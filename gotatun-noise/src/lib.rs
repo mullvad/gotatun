@@ -11,6 +11,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Noise protocol implementation for WireGuard cryptographic handshakes and sessions.
+//!
+//! Pick a crypto backend by enabling either the `aws-lc-rs` or `ring` feature. None is enabled by
+//! default.
 
 /// Error types for WireGuard protocol operations.
 pub mod errors;
@@ -26,18 +29,21 @@ mod psk;
 /// Wrapper-type for keeping secret keys and zeroizing them on drop.
 mod secret;
 mod session;
+#[cfg(not(feature = "mock_instant"))]
+pub mod sleepyinstant;
 mod timers;
 
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use zerocopy::IntoBytes;
 
-use crate::noise::errors::WireGuardError;
-use crate::noise::handshake::Handshake;
-use crate::noise::index_table::IndexTable;
-use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::timers::{TimerName, Timers};
-use crate::packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
+use crate::errors::WireGuardError;
+use crate::handshake::Handshake;
+use crate::index_table::IndexTable;
+use crate::rate_limiter::RateLimiter;
+use crate::timers::{TimerName, Timers};
+
 use gotatun_crypto::x25519;
+use gotatun_packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -208,10 +214,10 @@ impl<R: RngCore + Send> Tunn<R> {
     #[inline(always)]
     pub fn handle_outgoing_packet(
         &mut self,
-        mut packet: Packet,
+        packet: Packet,
         tun_mtu: impl FnMut() -> u16,
     ) -> Option<WgKind> {
-        packet = pad_to_x16(packet, tun_mtu);
+        let packet = pad_to_x16(packet, tun_mtu);
         self.dangerously_handle_outgoing_packet(packet)
     }
 
@@ -552,8 +558,8 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[cfg(feature = "mock_instant")]
-    use crate::noise::timers::{MAX_JITTER, REKEY_AFTER_TIME, REKEY_TIMEOUT, TimerName};
-    use crate::packet::Ipv4;
+    use crate::timers::{MAX_JITTER, REKEY_AFTER_TIME, REKEY_TIMEOUT, TimerName};
+    use gotatun_packet::Ipv4;
 
     const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
