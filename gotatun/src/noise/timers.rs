@@ -445,8 +445,9 @@ impl<R: rand::RngCore + Send> Tunn<R> {
         }
 
         if keepalive_required {
-            return Ok(self
-                .handle_outgoing_packet(crate::packet::Packet::from_bytes(BytesMut::new()), None));
+            return Ok(self.dangerously_handle_outgoing_packet(
+                gotatun_packet::Packet::from_bytes(BytesMut::new()),
+            ));
         }
 
         Ok(None)
