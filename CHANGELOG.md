@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
+### Changed
+- `noise::Tunn::handle_outgoing_packet` now takes any function that resolves to a `u16` as input.
+  Decopule `handle_outgoing_packet` from `MtuWatcher`, which is just an implementation of such a
+  function via `MtuWatcher::get`.
+
+
 ## [0.10.3] - 2026-11-09
 ### Fixed
 - Fix `AtomicU64` build errors on targets without native 64-bit atomics,

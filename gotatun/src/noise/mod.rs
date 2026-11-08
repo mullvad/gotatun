@@ -37,7 +37,6 @@ use crate::noise::index_table::IndexTable;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::timers::{TimerName, Timers};
 use crate::packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
-use crate::tun::MtuWatcher;
 use gotatun_crypto::x25519;
 
 use std::collections::VecDeque;
@@ -202,17 +201,29 @@ impl<R: RngCore + Send> Tunn<R> {
     /// a handshake initiation. `None` is returned if a handshake is already in progress. In that
     /// case, the packet is added to a queue.
     ///
-    /// If `tun_mtu` is `Some`, `packet` will be padded with `0`s to a multiple of 16 bytes,
-    /// clamped to not exceed MTU.
+    /// `packet` will be padded with `0`s to a multiple of 16 bytes, clamped to not exceed MTU.
+    ///
+    /// # Spec compliance
+    /// See section 5.4.6 of the [whitepaper](https://www.wireguard.com/papers/wireguard.pdf).
+    #[inline(always)]
     pub fn handle_outgoing_packet(
         &mut self,
         mut packet: Packet,
-        tun_mtu: Option<&mut MtuWatcher>,
+        tun_mtu: impl FnMut() -> u16,
     ) -> Option<WgKind> {
-        if let Some(tun_mtu) = tun_mtu {
-            packet = pad_to_x16(packet, tun_mtu);
-        }
+        packet = pad_to_x16(packet, tun_mtu);
+        self.dangerously_handle_outgoing_packet(packet)
+    }
 
+    /// Encapsulate a single packet.
+    ///
+    /// If there's an active session, return the encapsulated packet. Otherwise, if needed, return
+    /// a handshake initiation. `None` is returned if a handshake is already in progress. In that
+    /// case, the packet is added to a queue.
+    ///
+    /// `packet` will not automatically be padded correctly according to section 5.4.6 of the
+    /// [whitepaper](https://www.wireguard.com/papers/wireguard.pdf), [`Self::handle_outgoing_packet`] and [`pad_to_x16`].
+    fn dangerously_handle_outgoing_packet(&mut self, packet: Packet) -> Option<WgKind> {
         match self.encapsulate_with_session(packet) {
             Ok(encapsulated_packet) => Some(encapsulated_packet.into()),
             Err(packet) => {
@@ -438,10 +449,13 @@ impl<R: RngCore + Send> Tunn<R> {
     }
 
     /// Encapsulate and return all queued packets.
-    pub fn get_queued_packets(&mut self, tun_mtu: &mut MtuWatcher) -> impl Iterator<Item = WgKind> {
-        std::iter::from_fn(|| {
+    pub fn get_queued_packets(
+        &mut self,
+        mut tun_mtu: impl FnMut() -> u16,
+    ) -> impl Iterator<Item = WgKind> {
+        std::iter::from_fn(move || {
             self.dequeue_packet()
-                .and_then(|packet| self.handle_outgoing_packet(packet, Some(tun_mtu)))
+                .and_then(|packet| self.handle_outgoing_packet(packet, &mut tun_mtu))
         })
     }
 
@@ -511,15 +525,13 @@ impl<R: RngCore + Send> Tunn<R> {
 /// A literal interpretation would imply keeping track of the route MTU for each peer.
 /// Using the MTU from the TUN device instead is a simpler, more reasonable, approach.
 /// `wireguard-go` uses this same method.
-fn pad_to_x16(mut packet: Packet, tun_mtu: &mut MtuWatcher) -> Packet {
+fn pad_to_x16(mut packet: Packet, tun_mtu: impl FnOnce() -> u16) -> Packet {
     if packet.len().is_multiple_of(16) {
         return packet;
     }
 
     let padded_packet_len = {
-        // Getting the MTU involves atomics. Don't do it until we need to.
-        let mtu = tun_mtu.get();
-        let mtu = usize::from(mtu);
+        let mtu = usize::from(tun_mtu());
 
         if cfg!(debug_assertions) && packet.len() > mtu {
             tracing::debug!("Packet length exceeded MTU: {} > {mtu}", packet.len());
@@ -829,7 +841,7 @@ mod tests {
         assert!(matches!(my_tun.update_timers(), Ok(None)));
         let sent_packet_buf = create_ipv4_udp_packet();
         let _data = my_tun
-            .handle_outgoing_packet(sent_packet_buf.into_bytes(), None)
+            .dangerously_handle_outgoing_packet(sent_packet_buf.into_bytes())
             .expect("expected encapsulated packet");
 
         //Advance to timeout
@@ -866,14 +878,14 @@ mod tests {
             .set_sending_key_counter(session::REJECT_AFTER_MESSAGES - 1);
 
         // The last in-limit packet is still encapsulated and sent.
-        let last = my_tun.handle_outgoing_packet(create_ipv4_udp_packet().into_bytes(), None);
+        let last = my_tun.dangerously_handle_outgoing_packet(create_ipv4_udp_packet().into_bytes());
         assert!(
             matches!(last, Some(WgKind::Data(_))),
             "expected the last in-limit packet to be sent, got {last:?}"
         );
 
         // The next packet hits the limit: no data is sent, a new handshake begins instead.
-        let over = my_tun.handle_outgoing_packet(create_ipv4_udp_packet().into_bytes(), None);
+        let over = my_tun.dangerously_handle_outgoing_packet(create_ipv4_udp_packet().into_bytes());
         assert!(
             matches!(over, Some(WgKind::HandshakeInit(_))),
             "expected a new handshake instead of an encapsulated data packet, got {over:?}"
@@ -920,7 +932,7 @@ mod tests {
     fn assert_packet_roundtrip(from: &mut Tunn, to: &mut Tunn) {
         let sent = create_ipv4_udp_packet();
         let data = from
-            .handle_outgoing_packet(sent.clone().into_bytes(), None)
+            .dangerously_handle_outgoing_packet(sent.clone().into_bytes())
             .expect("session should encrypt the packet");
         let TunnResult::WriteToTunnel(received) = to.handle_incoming_packet(data) else {
             panic!("session should decrypt the packet");
@@ -1071,7 +1083,7 @@ mod tests {
 
         // Trigger the initial handshake via handle_outgoing_packet, which samples the deadline.
         let packet = create_ipv4_udp_packet();
-        let _ = my_tun.handle_outgoing_packet(packet.into_bytes(), None);
+        let _ = my_tun.dangerously_handle_outgoing_packet(packet.into_bytes());
 
         // Just before REKEY_TIMEOUT + jitter: no retry yet.
         MockClock::advance(expected_deadline - Duration::from_millis(1));
@@ -1118,7 +1130,7 @@ mod tests {
 
         let sent_packet_buf = create_ipv4_udp_packet();
         let data = their_tun
-            .handle_outgoing_packet(sent_packet_buf.into_bytes(), None)
+            .dangerously_handle_outgoing_packet(sent_packet_buf.into_bytes())
             .expect("expected encapsulated packet");
         let _ = my_tun.handle_incoming_packet(data);
 
@@ -1138,7 +1150,7 @@ mod tests {
         // session establishment (t = 0).
         let sent_packet_buf = create_ipv4_udp_packet();
         let _ = my_tun
-            .handle_outgoing_packet(sent_packet_buf.into_bytes(), None)
+            .dangerously_handle_outgoing_packet(sent_packet_buf.into_bytes())
             .expect("expected encapsulated packet");
 
         MockClock::advance(REKEY_AFTER - KEEPALIVE - Duration::from_secs(1) - MS);
@@ -1168,7 +1180,7 @@ mod tests {
 
         // Send a data packet at t = 1 s, leaving it unanswered.
         let data = my_tun
-            .handle_outgoing_packet(create_ipv4_udp_packet().into_bytes(), None)
+            .dangerously_handle_outgoing_packet(create_ipv4_udp_packet().into_bytes())
             .expect("expected encapsulated packet");
         let result = their_tun.handle_incoming_packet(data);
         assert!(matches!(result, TunnResult::WriteToTunnel(..)));
