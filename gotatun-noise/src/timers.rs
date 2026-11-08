@@ -11,8 +11,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::errors::WireGuardError;
-use crate::noise::Tunn;
-use crate::packet::WgKind;
+use crate::{N_SESSIONS, Tunn};
+use gotatun_packet::WgKind;
+use rand10::Rng;
 
 use std::ops::{Index, IndexMut, RangeInclusive};
 use std::time::Duration;
@@ -20,7 +21,6 @@ use std::time::Duration;
 use bytes::BytesMut;
 #[cfg(feature = "mock_instant")]
 use mock_instant::thread_local::Instant;
-use rand::Rng;
 
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
@@ -47,9 +47,9 @@ pub enum TimerName {
     TimeLastPacketReceived,
     /// Time we last send a packet
     TimeLastPacketSent,
-    /// Time we last received a valid [`crate::packet::WgData`] packet, except keepalives
+    /// Time we last received a valid [`gotatun_packet::WgData`] packet, except keepalives
     TimeLastDataPacketReceived,
-    /// Time we last sent a [`crate::packet::WgData`] packet, except keepalives
+    /// Time we last sent a [`gotatun_packet::WgData`] packet, except keepalives
     TimeLastDataPacketSent,
     /// Time we last received a cookie
     TimeCookieReceived,
@@ -211,7 +211,7 @@ impl IndexMut<TimerName> for Timers {
     }
 }
 
-impl<R: rand::RngCore + Send> Tunn<R> {
+impl<R: Rng + Send> Tunn<R> {
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
         let time = self.timers[TimeCurrent];
 
@@ -260,6 +260,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
             // Avoid consuming randomness for fixed deadlines.
             *range.start()
         } else {
+            use rand10::RngExt;
             self.jitter_rng.random_range(range)
         }
     }
@@ -270,8 +271,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
         session_idx: usize,
     ) {
         self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+        self.timers.session_timers[session_idx % N_SESSIONS] = self.timers[TimeCurrent];
         self.timers.is_initiator = is_initiator;
         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
     }
