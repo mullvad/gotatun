@@ -11,6 +11,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Noise protocol implementation for WireGuard cryptographic handshakes and sessions.
+//!
+//! Pick a crypto backend by enabling either the `aws-lc-rs` or `ring` feature. None is enabled by
+//! default.
 
 /// Error types for WireGuard protocol operations.
 pub mod errors;
@@ -26,18 +29,23 @@ mod psk;
 /// Wrapper-type for keeping secret keys and zeroizing them on drop.
 mod secret;
 mod session;
+#[cfg(not(feature = "mock_instant"))]
+pub mod sleepyinstant;
 mod timers;
 
-use rand::{RngCore, SeedableRng, rngs::StdRng};
+use rand10::rand_core::UnwrapErr;
+use rand10::rngs::{StdRng, SysRng};
+use rand10::{Rng, SeedableRng};
 use zerocopy::IntoBytes;
 
-use crate::noise::errors::WireGuardError;
-use crate::noise::handshake::Handshake;
-use crate::noise::index_table::IndexTable;
-use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::timers::{TimerName, Timers};
-use crate::packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
+use crate::errors::WireGuardError;
+use crate::handshake::Handshake;
+use crate::index_table::IndexTable;
+use crate::rate_limiter::RateLimiter;
+use crate::timers::{TimerName, Timers};
+
 use gotatun_crypto::x25519;
+use gotatun_packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -70,7 +78,7 @@ impl From<WireGuardError> for TunnResult {
 }
 
 /// Tunnel represents a point-to-point WireGuard connection.
-pub struct Tunn<R: RngCore + Send = StdRng> {
+pub struct Tunn<R: Rng + Send = StdRng> {
     /// The handshake currently in progress.
     handshake: handshake::Handshake,
     /// The [`N_SESSIONS`] most recent sessions.
@@ -109,12 +117,12 @@ impl Tunn<StdRng> {
             persistent_keepalive,
             index_table,
             rate_limiter,
-            StdRng::from_os_rng(),
+            StdRng::from_rng(&mut UnwrapErr(SysRng)),
         )
     }
 }
 
-impl<R: RngCore + Send> Tunn<R> {
+impl<R: Rng + Send> Tunn<R> {
     /// Create a new tunnel using own private key and the peer public key.
     pub fn new_with_rng(
         static_private: x25519::StaticSecret,
@@ -208,10 +216,10 @@ impl<R: RngCore + Send> Tunn<R> {
     #[inline(always)]
     pub fn handle_outgoing_packet(
         &mut self,
-        mut packet: Packet,
+        packet: Packet,
         tun_mtu: impl FnMut() -> u16,
     ) -> Option<WgKind> {
-        packet = pad_to_x16(packet, tun_mtu);
+        let packet = pad_to_x16(packet, tun_mtu);
         self.dangerously_handle_outgoing_packet(packet)
     }
 
@@ -549,11 +557,13 @@ fn pad_to_x16(mut packet: Packet, tun_mtu: impl FnOnce() -> u16) -> Packet {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "mock_instant")]
+    use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[cfg(feature = "mock_instant")]
-    use crate::noise::timers::{MAX_JITTER, REKEY_AFTER_TIME, REKEY_TIMEOUT, TimerName};
-    use crate::packet::Ipv4;
+    use crate::timers::{MAX_JITTER, REKEY_AFTER_TIME, REKEY_TIMEOUT, TimerName};
+    use gotatun_packet::Ipv4;
 
     const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
@@ -1043,17 +1053,21 @@ mod tests {
         // A deterministic RNG that always returns the same value.
         struct FixedRng(u32);
 
-        impl rand::RngCore for FixedRng {
-            fn next_u32(&mut self) -> u32 {
-                self.0
+        impl rand10::TryRng for FixedRng {
+            // TODO: swap for `!` once msrv is set to 1.100
+            type Error = Infallible;
+
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(self.0)
             }
 
-            fn next_u64(&mut self) -> u64 {
-                u64::from(self.0)
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(u64::from(self.0))
             }
 
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
                 dest.fill(0);
+                Ok(())
             }
         }
 

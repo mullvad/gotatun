@@ -13,7 +13,7 @@ use std::{future::ready, time::Duration};
 
 use futures::{StreamExt, future::pending};
 use mock::MockEavesdropper;
-use rand::{SeedableRng, rngs::StdRng};
+use rand10::{SeedableRng, rngs::StdRng};
 use tokio::{
     join, select,
     time::{sleep, timeout},
@@ -113,8 +113,8 @@ async fn wg_data_length_is_x16() {
 #[test_log::test]
 async fn test_indices() {
     // Compute the expected first index from each seeded RNG.
-    let expected_alice_idx =
-        IndexTable::next_id(&mut StdRng::seed_from_u64(mock::ALICE_INDEX_SEED));
+    let rng = &mut StdRng::seed_from_u64(mock::ALICE_INDEX_SEED);
+    let expected_alice_idx = IndexTable::next_id(rng);
     let expected_bob_idx = IndexTable::next_id(&mut StdRng::seed_from_u64(mock::BOB_INDEX_SEED));
 
     test_device_pair(async |eve| {
