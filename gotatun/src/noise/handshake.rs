@@ -26,7 +26,14 @@ use constant_time_eq::constant_time_eq_n;
 use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use gotatun_crypto::x25519;
 use std::convert::TryInto;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::SystemTime;
+// `std::time::SystemTime::now` panics on `wasm32-unknown-unknown`. `web-time` reads `Date.now()`
+// on `wasm` targets whose `target_os` is `unknown`, and re-exports the standard library's
+// `SystemTime` on the other `wasm` targets.
+#[cfg(target_family = "wasm")]
+use web_time::SystemTime;
 use zerocopy::IntoBytes;
 
 #[cfg(feature = "mock_instant")]
