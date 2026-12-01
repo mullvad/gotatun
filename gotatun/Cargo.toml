@@ -94,6 +94,9 @@ windows-sys = {
 }
 wintun-bindings = { workspace = true, default-features = false, optional = true }
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-time = { workspace = true }
+
 [target."cfg(unix)".dependencies]
 nix = {
   workspace = true,
