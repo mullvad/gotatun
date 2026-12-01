@@ -25,6 +25,13 @@ mod unix;
 #[cfg(unix)]
 use unix as inner;
 
+// `wasm32-unknown-emscripten` and `wasm32-wali-linux-musl` are also `unix` targets and use the
+// `unix` clock.
+#[cfg(all(target_family = "wasm", not(unix)))]
+mod wasm;
+#[cfg(all(target_family = "wasm", not(unix)))]
+use wasm as inner;
+
 /// A measurement of a monotonically nondecreasing clock.
 /// Opaque and useful only with [`Duration`].
 ///
