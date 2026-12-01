@@ -14,11 +14,25 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use futures::{FutureExt, select};
+use parking_lot::Mutex;
 use tokio::{io, sync::mpsc};
 
 use crate::packet::{Packet, PacketBufPool};
 use crate::task::Task;
 use crate::udp::{UdpRecv, UdpSend};
+
+/// Handle used by [`crate::device::Connection`] to stop and await a buffered
+/// UDP transport task so its underlying socket is closed before rebinding.
+pub(crate) struct StopHandle(Arc<Mutex<Option<Task>>>);
+
+impl StopHandle {
+    pub(crate) async fn stop(self) {
+        let task = self.0.lock().take();
+        if let Some(task) = task {
+            task.stop().await;
+        }
+    }
+}
 
 /// A [`UdpSend`] that wraps another [`UdpSend`] to provide buffering.
 ///
@@ -27,16 +41,23 @@ use crate::udp::{UdpRecv, UdpSend};
 /// full.
 #[derive(Clone)]
 pub struct BufferedUdpSend {
-    _send_task: Arc<Task>,
+    send_task: Arc<Mutex<Option<Task>>>,
 
-    /// Channel where IPv4 packets are sent to `_send_task`
+    /// Channel where IPv4 packets are sent to `send_task`
     send_tx_v4: mpsc::Sender<(Packet, SocketAddr)>,
 
-    /// Channel where IPv6 packets are sent to `_send_task`
+    /// Channel where IPv6 packets are sent to `send_task`
     send_tx_v6: mpsc::Sender<(Packet, SocketAddr)>,
 }
 
 impl BufferedUdpSend {
+    pub(crate) async fn stop(&self) {
+        let task = self.send_task.lock().take();
+        if let Some(task) = task {
+            task.stop().await;
+        }
+    }
+
     /// Wrap a [`UdpSend`] into a [`BufferedUdpSend`] with `capacity`.
     pub fn new(capacity: usize, udp_tx: impl UdpSend + 'static) -> Self {
         let (send_tx_v4, mut send_rx_v4) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
@@ -83,7 +104,7 @@ impl BufferedUdpSend {
         });
 
         Self {
-            _send_task: Arc::new(send_task),
+            send_task: Arc::new(Mutex::new(Some(send_task))),
             send_tx_v4,
             send_tx_v6,
         }
@@ -119,11 +140,15 @@ impl UdpSend for BufferedUdpSend {
 /// buffer is full. Any call to [`UdpRecv::recv_from`] on _this_ object will not block unless the
 /// buffer is empty.
 pub struct BufferedUdpReceive {
-    _recv_task: Arc<Task>,
+    recv_task: Arc<Mutex<Option<Task>>>,
     recv_rx: mpsc::Receiver<io::Result<(Packet, SocketAddr)>>,
 }
 
 impl BufferedUdpReceive {
+    pub(crate) fn stop_handle(&self) -> StopHandle {
+        StopHandle(Arc::clone(&self.recv_task))
+    }
+
     /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
     pub fn new(
         capacity: usize,
@@ -162,7 +187,7 @@ impl BufferedUdpReceive {
         });
 
         Self {
-            _recv_task: Arc::new(recv_task),
+            recv_task: Arc::new(Mutex::new(Some(recv_task))),
             recv_rx,
         }
     }
