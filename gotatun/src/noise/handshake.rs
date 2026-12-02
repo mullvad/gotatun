@@ -25,6 +25,8 @@ use chacha20poly1305::XChaCha20Poly1305;
 use constant_time_eq::constant_time_eq_n;
 use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use gotatun_crypto::x25519;
+use rand10::rand_core::UnwrapErr;
+use rand10::rngs::SysRng;
 use std::convert::TryInto;
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
@@ -791,7 +793,7 @@ impl Handshake {
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rand_core::OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random_from_rng(&mut UnwrapErr(SysRng));
         // msg.message_type = 1
         // msg.reserved_zero = { 0, 0, 0 }
         // msg.sender_index = little_endian(initiator.sender_index)
@@ -878,7 +880,7 @@ impl Handshake {
         };
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(rand_core::OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random_from_rng(&mut UnwrapErr(SysRng));
         let local_index = self.index_table.new_index();
         let local_index_val = local_index.value();
         // msg.message_type = 2

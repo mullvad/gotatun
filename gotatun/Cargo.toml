@@ -48,7 +48,7 @@ parking_lot = { workspace = true }
 pcap-file = { workspace = true, optional = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
-rand_core = { workspace = true, features = ["getrandom"] }
+rand10.workspace = true
 socket2 = { workspace = true, features = ["all"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
