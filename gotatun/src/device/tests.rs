@@ -189,9 +189,9 @@ async fn test_endpoint_roaming() {
 #[test_log::test]
 async fn add_peers_rejects_duplicate_public_keys() {
     use crate::device::Peer;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::{net::Ipv4Addr, sync::Arc};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     let (_alice, bob, _eve) = mock::device_pair().await;
     let initial_peers = bob.device.peers().await.len();
@@ -234,9 +234,9 @@ async fn add_peers_rejects_duplicate_public_keys() {
 #[test_log::test]
 async fn reverse_path_rejects_source_owned_by_another_peer() {
     use crate::device::Peer;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::net::Ipv4Addr;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     // Alice has 0.0.0.0/0 as it's allowed IP range
     let (alice, mut bob, _eve) = mock::device_pair().await;
@@ -572,7 +572,7 @@ async fn suspend_and_resume() {
 #[test_log::test]
 async fn listen_port_zero_reports_bound_port() {
     use crate::device::{DeviceBuilder, Peer};
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     let (tun, _app_tx, _app_rx) = mock::mock_tun();
     let peer = Peer::new(PublicKey::from(&StaticSecret::random()));
@@ -650,7 +650,7 @@ async fn reconfigure_while_suspended_stays_down() {
 #[test_log::test]
 async fn force_handshake() {
     use crate::device::Error;
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     let (alice, _bob, eve) = mock::device_pair().await;
     let mut inits = std::pin::pin!(eve.wg_handshake_init());

@@ -11,8 +11,8 @@
 
 use std::net::SocketAddr;
 
+use gotatun_crypto::x25519::PublicKey;
 use ipnetwork::IpNetwork;
-use x25519_dalek::PublicKey;
 
 #[cfg(feature = "daita")]
 use crate::device::daita::DaitaSettings;

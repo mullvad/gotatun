@@ -917,7 +917,6 @@ dependencies = [
  "web-time",
  "windows-sys 0.61.2",
  "wintun-bindings",
- "x25519-dalek",
  "zerocopy",
  "zeroize",
 ]

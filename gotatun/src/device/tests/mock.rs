@@ -18,6 +18,7 @@ use std::{
 use duplicate::duplicate;
 use either::for_both;
 use futures::{Stream, StreamExt};
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::Ipv4Network;
 use rand::random;
 use tokio::sync::{
@@ -25,7 +26,6 @@ use tokio::sync::{
     mpsc::{self, Receiver, Sender},
 };
 use tokio_stream::wrappers::BroadcastStream;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zerocopy::IntoBytes;
 
 use crate::{
