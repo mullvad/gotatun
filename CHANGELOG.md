@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
+### Changed
+- The `TunChannelTx` type no longer implements IPv4 reassembly. `new_udp_tunnel_channel` now returns
+  a `IpDefrag<TunChannelTx>` instead, where `IpDefrag` implements reassembly for any `IpSend`.
+
+
 ## [0.10.3] - 2026-11-09
 ### Fixed
 - Fix `AtomicU64` build errors on targets without native 64-bit atomics,
