@@ -547,19 +547,22 @@ mod tests {
 
     use super::*;
     use bytes::BytesMut;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     #[cfg(feature = "mock_instant")]
     use mock_instant::thread_local::MockClock;
+    use rand10::rand_core::UnwrapErr;
+    use rand10::rngs::SysRng;
 
     fn create_two_tuns() -> (Tunn, Tunn) {
         create_two_tuns_with_keepalive(None)
     }
 
     fn create_two_tuns_with_keepalive(persistent_keepalive: Option<u16>) -> (Tunn, Tunn) {
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
+        let my_secret_key = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let my_public_key = PublicKey::from(&my_secret_key);
 
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+        let their_secret_key = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let their_public_key = PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
         let my_tun = Tunn::new(
@@ -1044,10 +1047,10 @@ mod tests {
 
         MockClock::set_time(Duration::ZERO);
 
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+        let my_secret_key = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let my_public_key = PublicKey::from(&my_secret_key);
+        let their_secret_key = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let their_public_key = PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
         let mut my_tun = Tunn::new_with_rng(

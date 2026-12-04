@@ -27,6 +27,7 @@ ring = { workspace = true, optional = true }
 x25519-dalek = {
   workspace = true,
   features = [
+    "getrandom",
     "reusable_secrets",
     "static_secrets",
   ]

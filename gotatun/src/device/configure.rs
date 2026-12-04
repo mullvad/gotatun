@@ -12,8 +12,8 @@
 //! Configuration and inspection interface for WireGuard devices.
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::device::Error;
 use crate::device::{Connection, Device, DeviceState, DeviceTransports, Peer, Reconfigure};

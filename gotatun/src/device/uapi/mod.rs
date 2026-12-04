@@ -42,6 +42,7 @@ use crate::device::uapi::command::SetUnset;
 use crate::serialization::KeyBytes;
 use command::{Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse};
 use eyre::{Context, bail, eyre};
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use libc::EINVAL;
 #[cfg(unix)]
 use nix::unistd::{Gid, Uid};
@@ -568,9 +569,7 @@ async fn on_api_set(
     }
 
     if let Some(private_key) = private_key {
-        reconfigure |= device
-            .set_key(x25519_dalek::StaticSecret::from(private_key.0))
-            .await;
+        reconfigure |= device.set_key(StaticSecret::from(private_key.0)).await;
     }
 
     if let Some(listen_port) = listen_port {
@@ -613,7 +612,7 @@ async fn on_api_set(
             replace_allowed_ips,
         } = peer;
 
-        let public_key = x25519_dalek::PublicKey::from(public_key.0);
+        let public_key = PublicKey::from(public_key.0);
 
         if remove {
             // Completely remove a peer

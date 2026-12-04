@@ -48,7 +48,7 @@ parking_lot = { workspace = true }
 pcap-file = { workspace = true, optional = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
-rand_core = { workspace = true, features = ["getrandom"] }
+rand10.workspace = true
 socket2 = { workspace = true, features = ["all"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
@@ -56,13 +56,6 @@ tokio-util = { version = "0.7.18", default-features = false }
 tracing = { workspace = true }
 tun = { workspace = true, default-features = false, features = ["async"], optional = true }
 typed-builder = { workspace = true }
-x25519-dalek = {
-  workspace = true,
-  features = [
-    "reusable_secrets",
-    "static_secrets",
-  ]
-}
 zerocopy = { workspace = true, features = ["derive", "std"] }
 zeroize = { workspace = true }
 
@@ -73,7 +66,6 @@ gotatun = { workspace = true, features = ["socket"] }
 hex = { workspace = true }
 test-log = { workspace = true }
 tokio-stream = { workspace = true, features = ["sync"] }
-x25519-dalek = { workspace = true, features = ["getrandom"] }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { workspace = true }
