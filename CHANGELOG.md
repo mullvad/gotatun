@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `noise::Tunn::handle_outgoing_packet` now takes any function that resolves to a `u16` as input.
   Decouple `handle_outgoing_packet` from `MtuWatcher`, which is just an implementation of such a
   function via `MtuWatcher::get`.
+- The `TunChannelTx` type no longer implements IPv4 reassembly. `new_udp_tunnel_channel` now returns
+  a `IpDefrag<TunChannelTx>` instead, where `IpDefrag` implements reassembly for any `IpSend`.
 
 ### Fixed
 - Read `CLOCK_MONOTONIC` on watchOS, as on macOS, iOS and tvOS. watchOS has no `CLOCK_BOOTTIME`,
