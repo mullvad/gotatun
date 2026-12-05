@@ -46,7 +46,7 @@ use crate::noise::{Tunn, TunnResult};
 use crate::packet::{PacketBufPool, WgKind};
 use crate::task::Task;
 use crate::tun::{IpRecv, IpSend, MtuWatcher};
-use crate::udp::buffer::{BufferedUdpReceive, BufferedUdpSend};
+use crate::udp::buffer::{BufferedUdpReceive, BufferedUdpSend, StopHandle};
 use crate::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
 use allowed_ips::AllowedIps;
 use gotatun_crypto::x25519;
@@ -161,6 +161,10 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
 
 pub(crate) struct Connection<T: DeviceTransports> {
     udp: <T::UdpTransportFactory as UdpTransportFactory>::Send,
+    buffered_udp_tx: BufferedUdpSend,
+    buffered_udp_rx_stop: StopHandle,
+    #[cfg(feature = "daita")]
+    pool: PacketBufPool,
 
     /// The task that reads IPv4 traffic from the UDP socket.
     incoming: Task,
@@ -188,6 +192,15 @@ impl<T: DeviceTransports> Connection<T> {
 
         let pool = PacketBufPool::new_lazy(MAX_PACKET_BUFS);
 
+        // Stop existing DAITA hooks before tearing down the connection so no peer
+        // keeps a stale `BufferedUdpSend` clone alive across socket teardown.
+        #[cfg(feature = "daita")]
+        for peer_arc in device.peers.values() {
+            if let Some(daita) = peer_arc.lock().await.daita.take() {
+                daita.stop().await;
+            }
+        }
+
         // clean up existing connection
         if let Some(conn) = device.connection.take() {
             conn.stop().await;
@@ -211,6 +224,7 @@ impl<T: DeviceTransports> Connection<T> {
         let buffered_udp_tx = BufferedUdpSend::new(MAX_PACKET_BUFS, udp_tx.clone());
 
         let buffered_udp_rx = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp_rx, pool.clone());
+        let buffered_udp_rx_stop = buffered_udp_rx.stop_handle();
 
         // Start DAITA/hooks tasks
         #[cfg(feature = "daita")]
@@ -255,7 +269,7 @@ impl<T: DeviceTransports> Connection<T> {
             DeviceState::handle_incoming(
                 Arc::downgrade(&device_arc),
                 buffered_ip_tx.clone(),
-                buffered_udp_tx,
+                buffered_udp_tx.clone(),
                 buffered_udp_rx,
                 pool.clone(),
             )
@@ -265,6 +279,10 @@ impl<T: DeviceTransports> Connection<T> {
         debug_assert!(device.connection.is_none());
         device.connection = Some(Connection {
             udp: udp_tx,
+            buffered_udp_tx,
+            buffered_udp_rx_stop,
+            #[cfg(feature = "daita")]
+            pool,
             incoming,
             timers,
             outgoing,
@@ -916,12 +934,17 @@ impl<T: DeviceTransports> Connection<T> {
     async fn stop(self) {
         let Self {
             udp,
+            buffered_udp_tx,
+            buffered_udp_rx_stop,
+            #[cfg(feature = "daita")]
+                pool: _,
             incoming,
             timers,
             outgoing,
         } = self;
         drop(udp);
 
-        join!(incoming.stop(), timers.stop(), outgoing.stop(),);
+        join!(incoming.stop(), timers.stop(), outgoing.stop());
+        join!(buffered_udp_tx.stop(), buffered_udp_rx_stop.stop());
     }
 }
