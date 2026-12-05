@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Add `gotatun-packet` module.
 - Add `gotatun-crypto` module.
+- Add `gotatun-noise` module.
 - Add `PresharedKey` wrapper type which does best-effort zeroization of the secret key on drop.
   The type replaces the use of `[u8; 32]` for the PSK at the API boundary, and is a breaking change.
   This is the first step in addressing note _[3.5 Sensitive data not protected in memory]_ from the
@@ -18,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has no clocks, and for the WASI targets.
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
+
+### Changed
+- `noise::Tunn::handle_outgoing_packet` now takes any function that resolves to a `u16` as input.
+  Decouple `handle_outgoing_packet` from `MtuWatcher`, which is just an implementation of such a
+  function via `MtuWatcher::get`.
+
 
 ## [0.10.3] - 2026-11-09
 ### Fixed

@@ -10,10 +10,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use super::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
-use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
-use crate::noise::{TunnResult, WireGuardError};
-use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
+use crate::handshake::{LABEL_COOKIE, LABEL_MAC1};
+use crate::handshake::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, b2s_mac_24};
+use crate::{TunnResult, WireGuardError};
+use gotatun_packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
 
 use aead::inout::InOutBuf;
 use constant_time_eq::constant_time_eq;
@@ -22,7 +22,7 @@ use gotatun_crypto::x25519;
 use mock_instant::thread_local::Instant;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
-use rand::TryRngCore;
+use rand10::TryRng;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 #[cfg(target_has_atomic = "64")]
@@ -36,7 +36,7 @@ use crate::sleepyinstant::Instant;
 use aead::{AeadInOut, KeyInit, Nonce};
 use chacha20poly1305::{Key, XChaCha20Poly1305};
 use parking_lot::Mutex;
-use rand::rngs::OsRng;
+use rand10::rngs::SysRng;
 
 const COOKIE_REFRESH: u64 = 128; // Use 128 and not 120 so the compiler can optimize out the division
 const COOKIE_SIZE: usize = 16;
@@ -85,7 +85,7 @@ impl RateLimiter {
     /// * `limit` - Maximum number of packets allowed per rate limiting period
     pub fn new(public_key: &x25519::PublicKey, limit: u64) -> Self {
         let mut secret_key = [0u8; 16];
-        OsRng.try_fill_bytes(&mut secret_key).unwrap();
+        SysRng.try_fill_bytes(&mut secret_key).unwrap();
         RateLimiter {
             nonce_key: Self::rand_bytes(),
             secret_key,
@@ -103,7 +103,7 @@ impl RateLimiter {
 
     fn rand_bytes() -> [u8; 32] {
         let mut key = [0u8; 32];
-        OsRng.try_fill_bytes(&mut key).unwrap();
+        SysRng.try_fill_bytes(&mut key).unwrap();
         key
     }
 

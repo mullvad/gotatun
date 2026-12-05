@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-use crate::noise::secret::SecretBytes32;
+use crate::secret::SecretBytes32;
 
 /// WireGuard preshared key material.
 #[derive(Clone)]
