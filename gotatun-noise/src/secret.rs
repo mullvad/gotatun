@@ -9,7 +9,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 use zeroize::{Zeroize, Zeroizing};
 

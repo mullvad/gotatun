@@ -16,6 +16,8 @@
 //! default.
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 /// Error types for WireGuard protocol operations.
 pub mod errors;
 /// WireGuard handshake implementation using the Noise protocol.
@@ -48,9 +50,9 @@ use crate::timers::{TimerName, Timers};
 use gotatun_crypto::x25519;
 use gotatun_packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
 
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use core::time::Duration;
-use std::collections::VecDeque;
-use std::sync::Arc;
 
 pub use psk::PresharedKey;
 pub use timers::TimerParams;

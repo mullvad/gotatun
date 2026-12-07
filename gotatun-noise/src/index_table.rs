@@ -9,9 +9,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::sync::Arc;
 use core::fmt;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use rand10::rand_core::UnwrapErr;
 use rand10::rngs::{StdRng, SysRng};
