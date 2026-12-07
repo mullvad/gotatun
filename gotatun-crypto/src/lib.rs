@@ -17,7 +17,7 @@
 //!
 //! Enabling both backends compiles and links `ring` for nothing.
 //! Disable default features if you plan on using ring.
-
+#![no_std]
 // Warn on missing docs when running `cargo doc`
 #![cfg_attr(doc, warn(missing_docs))]
 // Enables this nightly only feature for the documentation build on docs.rs.
