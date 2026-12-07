@@ -14,6 +14,7 @@
 //!
 //! Pick a crypto backend by enabling either the `aws-lc-rs` or `ring` feature. None is enabled by
 //! default.
+#![forbid(unsafe_code)]
 
 /// Error types for WireGuard protocol operations.
 pub mod errors;
