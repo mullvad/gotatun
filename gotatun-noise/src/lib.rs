@@ -48,9 +48,9 @@ use crate::timers::{TimerName, Timers};
 use gotatun_crypto::x25519;
 use gotatun_packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
 
+use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
 pub use psk::PresharedKey;
 pub use timers::TimerParams;
@@ -462,7 +462,7 @@ impl<R: Rng + Send> Tunn<R> {
         &mut self,
         mut tun_mtu: impl FnMut() -> u16,
     ) -> impl Iterator<Item = WgKind> {
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             self.dequeue_packet()
                 .and_then(|packet| self.handle_outgoing_packet(packet, &mut tun_mtu))
         })
@@ -559,8 +559,9 @@ fn pad_to_x16(mut packet: Packet, tun_mtu: impl FnOnce() -> u16) -> Packet {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "mock_instant")]
-    use std::convert::Infallible;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use core::convert::Infallible;
+    use core::mem;
+    use core::net::{Ipv4Addr, SocketAddr};
 
     #[cfg(feature = "mock_instant")]
     use crate::timers::{MAX_JITTER, REKEY_AFTER_TIME, REKEY_TIMEOUT, TimerName};
@@ -797,7 +798,7 @@ mod tests {
         let mut resp = create_handshake_response(&mut their_tun, init.clone());
 
         // Mess with the mac of both the handshake init & handshake response packets.
-        std::mem::swap(&mut init.mac1, &mut resp.mac1);
+        mem::swap(&mut init.mac1, &mut resp.mac1);
 
         their_tun
             .rate_limiter

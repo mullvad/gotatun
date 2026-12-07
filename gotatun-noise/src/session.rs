@@ -14,14 +14,15 @@ use crate::errors::WireGuardError;
 use crate::index_table::Index;
 
 use bytes::{Buf, BytesMut};
+use core::fmt;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
 use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use gotatun_packet::{Packet, WgData, WgDataHeader, WgKind};
 use parking_lot::Mutex;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
-#[cfg(target_has_atomic = "64")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use zerocopy::FromBytes;
 
 /// The maximum number of transport data messages that may be sent or received under a single
@@ -40,8 +41,8 @@ pub struct Session {
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
 }
 
-impl std::fmt::Debug for Session {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
             "Session: {}<- ->{}",

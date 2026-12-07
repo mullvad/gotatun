@@ -17,6 +17,11 @@ use gotatun_packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
 
 use aead::inout::InOutBuf;
 use constant_time_eq::constant_time_eq;
+use core::net::{IpAddr, SocketAddr};
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
+use core::time::Duration;
 use gotatun_crypto::x25519;
 #[cfg(feature = "mock_instant")]
 use mock_instant::thread_local::Instant;
@@ -24,11 +29,6 @@ use mock_instant::thread_local::Instant;
 use portable_atomic::AtomicU64;
 use rand10::TryRng;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-#[cfg(target_has_atomic = "64")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;

@@ -10,7 +10,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use std::time::Duration;
+use core::time::Duration;
 
 use nix::sys::time::TimeSpec;
 use nix::time::{ClockId, clock_gettime};
@@ -37,7 +37,7 @@ pub(crate) struct Instant {
 
 impl Instant {
     pub(crate) fn now() -> Self {
-        // std::time::Instant unwraps as well, so feel safe doing so here
+        // core::time::Instant unwraps as well, so feel safe doing so here
         let t = clock_gettime(CLOCK_ID).unwrap();
         Self { t }
     }
