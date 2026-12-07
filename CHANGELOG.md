@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Decouple `handle_outgoing_packet` from `MtuWatcher`, which is just an implementation of such a
   function via `MtuWatcher::get`.
 
+### Fixed
+- Read `CLOCK_MONOTONIC` on watchOS, as on macOS, iOS and tvOS. watchOS has no `CLOCK_BOOTTIME`,
+  so the `noise` module did not build for the watchOS targets.
+
 
 ## [0.10.3] - 2026-11-09
 ### Fixed
