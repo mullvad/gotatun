@@ -33,9 +33,9 @@ etherparse = "0.13"
 eyre = "0.6.12"
 futures = "0.3.31"
 gotatun = { path = "./gotatun", version = "0.11.0", default-features = false }
-gotatun-crypto = { path = "gotatun-crypto", default-features = false }
-gotatun-noise = { path = "gotatun-noise", default-features = false }
-gotatun-packet = { path = "gotatun-packet" }
+gotatun-crypto = { path = "gotatun-crypto", version = "0.1.0", default-features = false }
+gotatun-noise = { path = "gotatun-noise", version = "0.1.0", default-features = false }
+gotatun-packet = { path = "gotatun-packet", version = "0.1.0" }
 hex = "0.4.3"
 hmac = "0.13.0"
 ip_network = "0.4.1"
