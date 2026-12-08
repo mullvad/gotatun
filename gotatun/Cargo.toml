@@ -56,7 +56,6 @@ zerocopy = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
-gotatun = { workspace = true, features = ["socket"] }
 hex = { workspace = true }
 rand10 = { workspace = true, features = ["std_rng"] }
 test-log = { workspace = true }

@@ -31,6 +31,7 @@
 //! `WSARecvMsg` reports an oversized datagram as a hard `WSAEMSGSIZE` error rather
 //! than truncating, which this portable harness cannot drive uniformly.
 #![cfg(not(target_os = "windows"))]
+#![cfg(feature = "socket")]
 
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::UdpRecv;

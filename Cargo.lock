@@ -883,7 +883,6 @@ dependencies = [
  "either",
  "eyre",
  "futures",
- "gotatun",
  "gotatun-crypto",
  "gotatun-noise",
  "gotatun-packet",
