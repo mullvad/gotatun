@@ -143,6 +143,11 @@ impl DaitaHooks {
         })
     }
 
+    /// Stop DAITA background tasks and wait for them to release any captured UDP handles.
+    pub(crate) async fn stop(self) {
+        tokio::join!(self._actions_task.stop(), self._events_task.stop());
+    }
+
     /// Map an outgoing data packet before encapsulation, padding it to constant size.
     ///
     /// Note:
