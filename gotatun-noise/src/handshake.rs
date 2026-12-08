@@ -22,13 +22,15 @@ use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
 use constant_time_eq::constant_time_eq_n;
+use core::convert::TryInto;
+use core::fmt;
+use core::mem;
+use core::time::Duration;
 use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use gotatun_crypto::x25519;
 use gotatun_packet::{Packet, WgCookieReply, WgHandshakeBase, WgHandshakeInit, WgHandshakeResp};
 use rand10::rand_core::UnwrapErr;
 use rand10::rngs::SysRng;
-use std::convert::TryInto;
-use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::SystemTime;
 // `std::time::SystemTime::now` panics on `wasm32-unknown-unknown`. `web-time` reads `Date.now()`
@@ -231,7 +233,7 @@ impl Tai64N {
             return Err(WireGuardError::InvalidTai64nTimestamp);
         }
 
-        let (sec_bytes, nano_bytes) = buf.split_at(std::mem::size_of::<u64>());
+        let (sec_bytes, nano_bytes) = buf.split_at(mem::size_of::<u64>());
         let secs = u64::from_be_bytes(sec_bytes.try_into().unwrap());
         let nano = u32::from_be_bytes(nano_bytes.try_into().unwrap());
 
@@ -269,8 +271,8 @@ struct NoiseParams {
     preshared_key: Option<PresharedKey>,
 }
 
-impl std::fmt::Debug for NoiseParams {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for NoiseParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NoiseParams")
             .field("static_public", &self.static_public)
             .field("static_private", &"<redacted>")
@@ -290,8 +292,8 @@ struct HandshakeInitSentState {
     time_sent: Instant,
 }
 
-impl std::fmt::Debug for HandshakeInitSentState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for HandshakeInitSentState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HandshakeInitSentState")
             .field("local_index", &self.local_index)
             .field("hash", &self.hash)
@@ -621,7 +623,7 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
         hash = b2s_hash(&hash, packet.timestamp.as_bytes());
 
-        self.previous = std::mem::replace(
+        self.previous = mem::replace(
             &mut self.state,
             HandshakeState::InitReceived {
                 chaining_key,
@@ -709,14 +711,14 @@ impl Handshake {
         let is_current = matches!(&self.state, HandshakeState::InitSent(state) if expected(state));
         let state = if is_current {
             let HandshakeState::InitSent(state) =
-                std::mem::replace(&mut self.state, HandshakeState::None)
+                mem::replace(&mut self.state, HandshakeState::None)
             else {
                 unreachable!("self.state was HandshakeState::InitSent")
             };
             state
         } else {
             let HandshakeState::InitSent(state) =
-                std::mem::replace(&mut self.previous, HandshakeState::None)
+                mem::replace(&mut self.previous, HandshakeState::None)
             else {
                 unreachable!("self.previous was HandshakeState::InitSent")
             };
@@ -846,7 +848,7 @@ impl Handshake {
         hash = b2s_hash(&hash, handshake.timestamp.as_bytes());
 
         let time_now = Instant::now();
-        self.previous = std::mem::replace(
+        self.previous = mem::replace(
             &mut self.state,
             HandshakeState::InitSent(HandshakeInitSentState {
                 local_index,
@@ -863,7 +865,7 @@ impl Handshake {
     }
 
     fn format_handshake_response(&mut self, buf: Packet) -> (Packet<WgHandshakeResp>, Session) {
-        let state = std::mem::replace(&mut self.state, HandshakeState::None);
+        let state = mem::replace(&mut self.state, HandshakeState::None);
         let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index) = match state {
             HandshakeState::InitReceived {
                 chaining_key,

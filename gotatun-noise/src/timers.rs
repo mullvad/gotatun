@@ -15,8 +15,8 @@ use crate::{N_SESSIONS, Tunn};
 use gotatun_packet::WgKind;
 use rand10::Rng;
 
-use std::ops::{Index, IndexMut, RangeInclusive};
-use std::time::Duration;
+use core::ops::{Index, IndexMut, RangeInclusive};
+use core::time::Duration;
 
 use bytes::BytesMut;
 #[cfg(feature = "mock_instant")]
