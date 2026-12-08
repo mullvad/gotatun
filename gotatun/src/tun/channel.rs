@@ -91,6 +91,7 @@ impl IpSend for TunChannelTx {
 }
 
 impl<Send> IpDefrag<Send> {
+    /// This wraps any [`IpSend`] to reassemble IP fragments on [`IpSend::send`].
     pub fn new(inner: Send) -> Self {
         IpDefrag {
             inner,
