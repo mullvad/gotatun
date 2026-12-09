@@ -901,7 +901,7 @@ dependencies = [
  "rand_chacha",
  "socket2",
  "test-log",
- "thiserror 1.0.69",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -979,7 +979,7 @@ dependencies = [
  "duplicate",
  "either",
  "eyre",
- "thiserror 1.0.69",
+ "thiserror 2.0.20",
  "zerocopy",
 ]
 
