@@ -9,9 +9,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use core::fmt;
-use std::collections::HashSet;
 use std::sync::Mutex;
 
 use rand10::rand_core::UnwrapErr;
@@ -22,7 +22,7 @@ use rand10::{Rng, SeedableRng};
 ///
 /// All peers share a single `IndexTable` to ensure no two sessions use the same index.
 /// Indices are random `u32`s and freed automatically when the returned [`Index`] is dropped.
-pub struct IndexTable<R = StdRng>(Arc<Mutex<(R, HashSet<u32>)>>);
+pub struct IndexTable<R = StdRng>(Arc<Mutex<(R, BTreeSet<u32>)>>);
 
 /// A 32-bit index that locally represents the other peer, analogous to IPsec’s “SPI”.
 ///
@@ -65,7 +65,7 @@ where
 
     /// Create a new [`IndexTable`] using the given [`Rng`].
     pub fn from_rng(rng: R) -> IndexTable<R> {
-        IndexTable(Arc::new(Mutex::new((rng, HashSet::new()))))
+        IndexTable(Arc::new(Mutex::new((rng, BTreeSet::new()))))
     }
 }
 
