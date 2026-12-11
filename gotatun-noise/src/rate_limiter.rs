@@ -16,6 +16,7 @@ use crate::{TunnResult, WireGuardError};
 use gotatun_packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
 
 use aead::inout::InOutBuf;
+use alloc::collections::BTreeMap;
 use constant_time_eq::constant_time_eq;
 use core::net::{IpAddr, SocketAddr};
 #[cfg(target_has_atomic = "64")]
@@ -28,7 +29,6 @@ use mock_instant::thread_local::Instant;
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
 use rand10::TryRng;
-use std::collections::HashMap;
 
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
@@ -48,7 +48,7 @@ const RESET_PERIOD: Duration = Duration::from_secs(1);
 type Cookie = [u8; COOKIE_SIZE];
 
 struct IpCounts {
-    counts: HashMap<IpAddr, u64>,
+    counts: BTreeMap<IpAddr, u64>,
     last_reset: Instant,
 }
 
@@ -95,7 +95,7 @@ impl RateLimiter {
             cookie_key: b2s_hash(LABEL_COOKIE, public_key.as_bytes()).into(),
             limit,
             ip_counts: Mutex::new(IpCounts {
-                counts: HashMap::new(),
+                counts: BTreeMap::new(),
                 last_reset: Instant::now(),
             }),
         }
