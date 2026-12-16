@@ -367,6 +367,121 @@ async fn modify_peer_timer_params_reach_tunnel() {
     }
 }
 
+#[tokio::test]
+#[test_log::test]
+async fn uapi_set_preserves_session() {
+    let (alice, mut bob, eve) = mock::device_pair().await;
+    let inits = eve.wg_handshake_init();
+    let packet = mock::packet(b"Hello!");
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    let peer_key = get_first_and_only_peer(&alice).await.public_key;
+    uapi_set_peer(
+        &alice,
+        peer_key.as_bytes(),
+        &format!(
+            "update_only=true\npreshared_key={}\nendpoint=10.0.0.3:1234\n\
+             persistent_keepalive_interval=25\nreplace_allowed_ips=true\n\
+             allowed_ip=192.168.0.0/24\n",
+            "a5".repeat(32),
+        ),
+    )
+    .await;
+
+    let peer = get_first_and_only_peer(&alice).await;
+    assert_eq!(peer.preshared_key.unwrap().as_bytes(), &[0xA5; 32]);
+    assert_eq!(peer.endpoint, Some("10.0.0.3:1234".parse().unwrap()));
+    assert_eq!(peer.keepalive, Some(25));
+    assert_eq!(peer.allowed_ips, ["192.168.0.0/24".parse().unwrap()]);
+    assert_has_session(&alice, &peer_key).await;
+    // Bob lacks the 0xA5 PSK, so delivery only succeeds on the preserved transport session.
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    uapi_set_peer(
+        &alice,
+        &[0x42; 32],
+        "update_only=true\npersistent_keepalive_interval=99\n",
+    )
+    .await;
+    assert_eq!(alice.device.peers().await.len(), 1);
+
+    let extra_key = [0x43; 32];
+    uapi_set_peer(
+        &alice,
+        &extra_key,
+        "endpoint=10.0.0.4:5678\nallowed_ip=10.2.0.0/16\n",
+    )
+    .await;
+    let peers = alice.device.peers().await;
+    assert_eq!(peers.len(), 2);
+    let extra = peers
+        .iter()
+        .find(|p| p.peer.public_key.as_bytes() == &extra_key)
+        .expect("new peer should exist");
+    assert_eq!(extra.peer.endpoint, Some("10.0.0.4:5678".parse().unwrap()));
+    assert_eq!(extra.peer.allowed_ips, ["10.2.0.0/16".parse().unwrap()]);
+
+    uapi_set_peer(&alice, &extra_key, "remove=true\n").await;
+    assert_eq!(alice.device.peers().await.len(), 1);
+
+    uapi_set_peer(
+        &alice,
+        peer_key.as_bytes(),
+        &format!(
+            "preshared_key={}\npersistent_keepalive_interval=0\nallowed_ip=10.1.0.0/16\n",
+            "00".repeat(32),
+        ),
+    )
+    .await;
+
+    let peer = get_first_and_only_peer(&alice).await;
+    assert!(peer.preshared_key.is_none());
+    assert_eq!(peer.endpoint, Some("10.0.0.3:1234".parse().unwrap()));
+    assert_eq!(peer.keepalive, None);
+    assert_eq!(
+        peer.allowed_ips,
+        [
+            "10.1.0.0/16".parse().unwrap(),
+            "192.168.0.0/24".parse().unwrap(),
+        ]
+    );
+    assert_has_session(&alice, &peer_key).await;
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    alice.device.stop().await;
+    bob.device.stop().await;
+    assert_eq!(inits.count().await, 1);
+}
+
+#[cfg(feature = "daita-uapi")]
+#[tokio::test]
+#[test_log::test]
+async fn uapi_set_daita_preserves_session() {
+    let (alice, mut bob, eve) = mock::device_pair().await;
+    let inits = eve.wg_handshake_init();
+    let packet = mock::packet(b"Hello!");
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    let peer_key = get_first_and_only_peer(&alice).await.public_key;
+    for (config, daita_enabled) in [
+        ("daita_enable=1\n", true),
+        ("persistent_keepalive_interval=25\n", true),
+        ("daita_enable=0\n", false),
+    ] {
+        uapi_set_peer(&alice, peer_key.as_bytes(), config).await;
+
+        let peers = alice.device.peers().await;
+        assert_eq!(peers[0].peer.daita_settings.is_some(), daita_enabled);
+        assert_eq!(peers[0].stats.daita.is_some(), daita_enabled);
+        assert_has_session(&alice, &peer_key).await;
+        send_and_expect_delivery(&alice, &mut bob, &packet).await;
+    }
+
+    alice.device.stop().await;
+    bob.device.stop().await;
+    assert_eq!(inits.count().await, 1);
+}
+
 /// The number of packets we send through the tunnel
 fn packet_count() -> usize {
     mock::packets_of_every_size().len()
@@ -465,6 +580,41 @@ async fn get_first_and_only_peer(device: &mock::MockDevice) -> crate::device::Pe
     let peers = device.device.peers().await;
     let [stats] = <[_; 1]>::try_from(peers).expect("expected exactly one peer");
     stats.peer
+}
+
+async fn uapi_set_peer(device: &mock::MockDevice, public_key: &[u8; 32], config: &str) {
+    use crate::device::{
+        DeviceState,
+        uapi::{
+            UapiServer,
+            command::{Request, Response},
+        },
+    };
+    use std::sync::Arc;
+
+    let (client, server) = UapiServer::new();
+    tokio::spawn(DeviceState::handle_api(
+        Arc::downgrade(&device.device.inner),
+        server,
+    ));
+
+    let request: Request = format!("set=1\npublic_key={}\n{config}", hex::encode(public_key))
+        .parse()
+        .expect("valid UAPI request");
+    let response = client.send(request).await.expect("UAPI server is running");
+    assert!(matches!(response, Response::Set(set) if set.errno == 0));
+}
+
+async fn assert_has_session(
+    device: &mock::MockDevice,
+    public_key: &gotatun_crypto::x25519::PublicKey,
+) {
+    let state = device.device.inner.read().await;
+    let peer = state.peers[public_key].lock().await;
+    assert!(
+        peer.tunnel.has_active_session(),
+        "peer should still have its session"
+    );
 }
 
 /// Advance the mock clock so consecutive handshakes get distinct timestamps.
