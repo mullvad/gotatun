@@ -16,6 +16,8 @@ use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
 
 use crate::device::Error;
+#[cfg(feature = "daita-uapi")]
+use crate::device::daita::DaitaSettings;
 use crate::device::{Connection, Device, DeviceState, DeviceTransports, Peer, Reconfigure};
 use crate::noise::PresharedKey;
 use crate::noise::TimerParams;
@@ -70,7 +72,7 @@ pub struct PeerStats {
 /// Use [`Device::write`] to obtain this handle. Changes are applied when this handle is dropped.
 pub struct DeviceWrite<'a, T: DeviceTransports> {
     device: &'a mut DeviceState<T>,
-    reconfigure: Reconfigure,
+    pub(super) reconfigure: Reconfigure,
     set_private_key: Option<StaticSecret>,
 }
 
@@ -97,6 +99,8 @@ pub struct PeerMut {
     endpoint: Update<SocketAddr>,
     keepalive: Update<u16>,
     timer_params: Update<TimerParams>,
+    #[cfg(feature = "daita-uapi")]
+    daita_settings: Update<DaitaSettings>,
 
     clear_allowed_ips: bool,
     add_allowed_ips: Vec<IpNetwork>,
@@ -119,6 +123,11 @@ impl PeerMut {
     /// Set or clear the persistent keepalive interval (in seconds) for this peer.
     pub fn set_keepalive(&mut self, keepalive: Option<u16>) {
         self.keepalive = keepalive.into();
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    pub(super) fn set_daita_settings(&mut self, settings: Option<DaitaSettings>) {
+        self.daita_settings = settings.into();
     }
 
     /// Override the WireGuard timer deadlines for this peer, or restore the defaults with `None`.
@@ -214,7 +223,15 @@ impl<T: DeviceTransports> DeviceRead<'_, T> {
     }
 }
 
-impl<T: DeviceTransports> DeviceWrite<'_, T> {
+impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
+    pub(super) fn new(device: &'a mut DeviceState<T>) -> Self {
+        Self {
+            device,
+            reconfigure: Reconfigure::No,
+            set_private_key: None,
+        }
+    }
+
     /// Change the private key of the device.
     pub async fn set_private_key(&mut self, private_key: StaticSecret) {
         self.reconfigure |= self.device.set_key(private_key).await;
@@ -335,6 +352,8 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
             endpoint,
             keepalive,
             timer_params,
+            #[cfg(feature = "daita-uapi")]
+            daita_settings,
         } = peer_mut;
 
         if let Update::Set(preshared_key) = preshared_key {
@@ -349,6 +368,12 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
             existing_peer
                 .tunnel
                 .dangerously_set_timer_params(timer_params.unwrap_or_default());
+        }
+
+        #[cfg(feature = "daita-uapi")]
+        if let Update::Set(daita_settings) = daita_settings {
+            existing_peer.set_daita_settings(daita_settings);
+            self.reconfigure = Reconfigure::Yes;
         }
 
         if let Update::Set(addr) = endpoint {
@@ -482,11 +507,7 @@ impl<T: DeviceTransports> Device<T> {
         f: impl AsyncFnOnce(&mut DeviceWrite<T>) -> X,
     ) -> Result<X, Error> {
         let mut state = self.inner.write().await;
-        let mut configurator = DeviceWrite {
-            device: &mut state,
-            reconfigure: Reconfigure::No,
-            set_private_key: None,
-        };
+        let mut configurator = DeviceWrite::new(&mut state);
 
         let t = f(&mut configurator).await;
 
