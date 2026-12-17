@@ -35,26 +35,23 @@
 /// Command types for the WireGuard userspace API.
 pub mod command;
 
-use super::{Connection, DeviceState, Reconfigure};
 use crate::device::DeviceTransports;
-use crate::device::configure::DeviceWrite;
-use crate::device::uapi::command::SetUnset;
+use crate::device::configure::{DeviceRead, DeviceWrite, WeakDevice};
 use crate::serialization::KeyBytes;
 use command::{Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse};
-use eyre::{Context, bail, eyre};
+use eyre::{bail, eyre};
 use gotatun_crypto::x25519::{PublicKey, StaticSecret};
-use libc::EINVAL;
+use libc::{EINVAL, EIO};
 #[cfg(unix)]
 use nix::unistd::{Gid, Uid};
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::str::FromStr;
-use std::sync::Weak;
-#[cfg(feature = "daita-uapi")]
-use std::sync::atomic;
 use std::time::SystemTime;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use super::Error;
 
 #[cfg(unix)]
 const SOCK_DIR: &str = "/var/run/wireguard";
@@ -326,14 +323,22 @@ async fn dispatch_request(
 ) -> eyre::Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let request = Request::from_str(s).wrap_err("Failed to parse command")?;
-
-    let Some(response) = client.send(request).await.ok() else {
-        bail!("Server hung up");
+    let response = match Request::from_str(s) {
+        Ok(request) => {
+            let Some(response) = client.send(request).await.ok() else {
+                bail!("Server hung up");
+            };
+            response
+        }
+        Err(error) => {
+            // Like wireguard-go, reply with EINVAL to malformed requests, and keep
+            // serving subsequent requests on the connection.
+            tracing::warn!("Failed to parse UAPI command: {error}");
+            Response::Set(SetResponse { errno: EINVAL })
+        }
     };
 
-    let response_str = format!("{response}\n");
-    if let Err(e) = w.write_all(response_str.as_bytes()).await {
+    if let Err(e) = w.write_all(format!("{response}\n").as_bytes()).await {
         tracing::error!("Failed to write API response: {e}");
     }
 
@@ -376,10 +381,19 @@ fn run_uapi_protocol_sync(client: UapiClient, r: impl Read, mut w: impl Write) {
 }
 
 fn dispatch_request_sync(client: &UapiClient, w: &mut impl Write, s: &str) -> eyre::Result<()> {
-    let request = Request::from_str(s).wrap_err("Failed to parse command")?;
-
-    let Some(response) = client.send_sync(request).ok() else {
-        bail!("Server hung up");
+    let response = match Request::from_str(s) {
+        Ok(request) => {
+            let Some(response) = client.send_sync(request).ok() else {
+                bail!("Server hung up");
+            };
+            response
+        }
+        Err(error) => {
+            // Like wireguard-go, reply with EINVAL to malformed requests, and keep
+            // serving subsequent requests on the connection.
+            tracing::warn!("Failed to parse UAPI command: {error}");
+            Response::Set(SetResponse { errno: EINVAL })
+        }
     };
 
     if let Err(e) = writeln!(w, "{response}") {
@@ -411,134 +425,82 @@ fn create_sock_dir() -> eyre::Result<()> {
     Ok(())
 }
 
-impl<T: DeviceTransports> DeviceState<T> {
-    pub(super) async fn handle_api(device: Weak<RwLock<Self>>, mut api: UapiServer) {
-        loop {
-            let Some((request, respond)) = api.recv().await else {
-                // The remote side is closed
-                return;
-            };
+pub(super) async fn handle_uapi<T: DeviceTransports>(device: WeakDevice<T>, mut uapi: UapiServer) {
+    loop {
+        let Some((request, respond)) = uapi.recv().await else {
+            // The remote side is closed
+            return;
+        };
+        let Some(device) = device.upgrade() else {
+            return;
+        };
 
-            let Some(device) = device.upgrade() else {
-                return;
-            };
-            let response = match request {
-                Request::Get(get) => {
-                    let device_guard = device.read().await;
-                    Response::Get(on_api_get(get, &device_guard).await)
-                }
-                Request::Set(set) => {
-                    let mut device_guard = device.write().await;
-                    let (response, reconfigure) = on_api_set(set, &mut device_guard).await;
-                    drop(device_guard);
-
-                    if reconfigure == Reconfigure::Yes {
-                        match Connection::set_up(device.clone()).await {
-                            Ok(()) => Response::Set(response),
-                            Err(err) => {
-                                // TODO: error message
-                                tracing::error!("Failed to set up stuff: {err}");
-                                // TODO: response code
-                                Response::Set(SetResponse { errno: EINVAL })
-                            }
-                        }
-                    } else {
-                        Response::Set(response)
+        let response = match request {
+            Request::Get(get) => {
+                Response::Get(device.read(async |d| on_api_get(get, d).await).await)
+            }
+            Request::Set(set) => Response::Set(SetResponse {
+                errno: match device
+                    .write(async |d| on_api_set(set, d).await)
+                    .await
+                    .flatten()
+                {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        tracing::error!("UAPI SET request failed: {error}");
+                        errno(&error)
                     }
-                } //_ => EIO,
-            };
+                },
+            }),
+        };
 
-            let _ = respond.send(response);
-
-            // The protocol requires to return an error code as the response, or zero on success
-            //channel.tx.send(format!("errno={}\n", status)).ok();
-        }
+        // `Response`'s `Display` impl includes the `errno` line required by the protocol
+        let _ = respond.send(response);
     }
-
-    // fn register_monitor(&self, _path: String) -> Result<(), Error> {
-    //     // TODO: fix this
-    //
-    //     self.queue.new_periodic_event(
-    //         Box::new(move |d, _| {
-    //             // This is not a very nice hack to detect if the control socket was removed
-    //             // and exiting nicely as a result. We check every 3 seconds in a loop if the
-    //             // file was deleted by stating it.
-    //             // The problem is that on linux inotify can be used quite beautifully to detect
-    //             // deletion, and kqueue EVFILT_VNODE can be used for the same purpose, but that
-    //             // will require introducing new events, for no measurable benefit.
-    //             // TODO: Could this be an issue if we restart the service too quickly?
-    //             let path = std::path::Path::new(&path);
-    //             if !path.exists() {
-    //                 d.trigger_exit();
-    //                 return Action::Exit;
-    //             }
-    //
-    //             Action::Continue
-    //         }),
-    //         std::time::Duration::from_millis(1000),
-    //     )?;
-    //
-    //     Ok(())
-    // }
 }
 
 /// Handle a [Get] request.
-async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetResponse {
+async fn on_api_get(_: Get, d: &DeviceRead<'_, impl DeviceTransports>) -> GetResponse {
     let mut peers = vec![];
-    for (public_key, peer) in &d.peers {
-        let peer = peer.lock().await;
-        let (_, tx_bytes, rx_bytes, ..) = peer.tunnel.stats();
-        let endpoint = peer.endpoint().addr;
+    for crate::device::configure::PeerStats { peer, stats } in d.peers().await {
         #[cfg(feature = "daita-uapi")]
-        let daita_overhead = peer.daita.as_ref().map(|daita| daita.daita_overhead());
+        let daita_stats = stats.daita.as_ref();
 
-        let last_handshake_time = peer.time_since_last_handshake().and_then(|d| {
+        let last_handshake_time = stats.last_handshake.and_then(|d| {
             SystemTime::now()
                 .checked_sub(d)?
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .ok()
         });
-
         peers.push(GetPeer {
-            peer: Peer {
-                public_key: KeyBytes(*public_key.as_bytes()),
-                preshared_key: peer
-                    .preshared_key()
-                    .map(|key| command::SetUnset::Set(KeyBytes(*key.as_bytes()))),
-                endpoint,
-                persistent_keepalive_interval: peer.persistent_keepalive(),
-                allowed_ip: peer.allowed_ips().collect(),
-                #[cfg(feature = "daita-uapi")]
-                daita_settings: peer.daita_settings().cloned().map(SetUnset::Set),
-            },
+            peer: peer.into(),
             last_handshake_time_sec: last_handshake_time.map(|t| t.as_secs()),
             last_handshake_time_nsec: last_handshake_time.map(|t| t.subsec_nanos()),
-            rx_bytes: Some(rx_bytes as u64),
-            tx_bytes: Some(tx_bytes as u64),
+            rx_bytes: Some(stats.rx_bytes as u64),
+            tx_bytes: Some(stats.tx_bytes as u64),
             #[cfg(feature = "daita-uapi")]
-            tx_padding_bytes: daita_overhead.map(|p| p.tx_padding_bytes as u64),
+            tx_padding_bytes: daita_stats.map(|p| p.tx_padding_bytes as u64),
             #[cfg(not(feature = "daita-uapi"))]
             tx_padding_bytes: None,
             #[cfg(feature = "daita-uapi")]
-            tx_decoy_packet_bytes: daita_overhead
-                .map(|p| p.tx_decoy_packet_bytes.load(atomic::Ordering::SeqCst) as u64),
+            tx_decoy_packet_bytes: daita_stats.map(|p| p.tx_decoy_packet_bytes as u64),
             #[cfg(not(feature = "daita-uapi"))]
             tx_decoy_packet_bytes: None,
             #[cfg(feature = "daita-uapi")]
-            rx_padding_bytes: daita_overhead.map(|p| p.rx_padding_bytes as u64),
+            rx_padding_bytes: daita_stats.map(|p| p.rx_padding_bytes as u64),
             #[cfg(not(feature = "daita-uapi"))]
             rx_padding_bytes: None,
             #[cfg(feature = "daita-uapi")]
-            rx_decoy_packet_bytes: daita_overhead.map(|p| p.rx_decoy_packet_bytes as u64),
+            rx_decoy_packet_bytes: daita_stats.map(|p| p.rx_decoy_packet_bytes as u64),
             #[cfg(not(feature = "daita-uapi"))]
             rx_decoy_packet_bytes: None,
         });
     }
 
     GetResponse {
-        private_key: d.key_pair.as_ref().map(|k| KeyBytes(k.0.to_bytes())),
-        listen_port: Some(d.port),
-        fwmark: d.fwmark,
+        private_key: d.private_key().as_ref().map(|k| KeyBytes(k.to_bytes())),
+        listen_port: Some(d.listen_port()),
+        fwmark: d.fwmark(),
         peers,
         errno: 0,
     }
@@ -547,11 +509,9 @@ async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetRespon
 /// Handle a [Set] request.
 async fn on_api_set(
     set: Set,
-    device: &mut DeviceState<impl DeviceTransports>,
-) -> (SetResponse, Reconfigure) {
-    if let Err(errno) = validate_set(&set) {
-        return (SetResponse { errno }, Reconfigure::No);
-    }
+    device: &mut DeviceWrite<'_, impl DeviceTransports>,
+) -> Result<(), Error> {
+    validate_set(&set)?;
 
     let Set {
         private_key,
@@ -562,30 +522,29 @@ async fn on_api_set(
         peers,
     } = set;
 
-    let mut reconfigure: Reconfigure = Reconfigure::No;
-
     if replace_peers {
         device.clear_peers();
     }
 
     if let Some(private_key) = private_key {
-        reconfigure |= device.set_key(StaticSecret::from(private_key.0)).await;
+        device
+            .set_private_key(StaticSecret::from(private_key.0))
+            .await;
     }
 
     if let Some(listen_port) = listen_port {
-        reconfigure |= device.set_port(listen_port);
+        device.set_listen_port(listen_port);
     }
 
     if let Some(new_fwmark) = fwmark {
         #[cfg(target_os = "linux")]
         {
             let new_fwmark = match new_fwmark {
-                command::SetUnset::Set(value) => Some(u32::from(value)),
-                command::SetUnset::Unset => None,
+                command::SetUnset::Set(value) => u32::from(value),
+                command::SetUnset::Unset => 0,
             };
-            if new_fwmark != device.fwmark {
-                device.fwmark = new_fwmark;
-                reconfigure = Reconfigure::Yes;
+            if Some(new_fwmark) != device.fwmark() {
+                device.set_fwmark(new_fwmark)?;
             }
         }
 
@@ -594,8 +553,6 @@ async fn on_api_set(
         #[cfg(not(target_os = "linux"))]
         let _ = new_fwmark;
     }
-
-    let mut device_write = DeviceWrite::new(device);
 
     for peer in peers {
         let SetPeer {
@@ -617,15 +574,15 @@ async fn on_api_set(
         let public_key = PublicKey::from(public_key.0);
 
         if remove {
-            device_write.remove_peer(&public_key).await;
+            device.remove_peer(&public_key).await;
             continue;
         }
 
         if !update_only {
-            device_write.add_peer(crate::device::Peer::new(public_key));
+            device.add_peer(crate::device::Peer::new(public_key));
         }
 
-        device_write
+        device
             .modify_peer(&public_key, |peer| {
                 if let Some(endpoint) = endpoint {
                     peer.set_endpoint(Some(endpoint));
@@ -636,15 +593,17 @@ async fn on_api_set(
                 }
 
                 match preshared_key {
-                    Some(SetUnset::Set(psk)) => peer.set_preshared_key(Some(psk.0.into())),
-                    Some(SetUnset::Unset) => peer.set_preshared_key(None),
+                    Some(command::SetUnset::Set(psk)) => peer.set_preshared_key(Some(psk.0.into())),
+                    Some(command::SetUnset::Unset) => peer.set_preshared_key(None),
                     None => (),
                 }
 
                 #[cfg(feature = "daita-uapi")]
                 match daita_settings {
-                    Some(SetUnset::Set(settings)) => peer.set_daita_settings(Some(settings)),
-                    Some(SetUnset::Unset) => peer.set_daita_settings(None),
+                    Some(command::SetUnset::Set(settings)) => {
+                        peer.set_daita_settings(Some(settings))
+                    }
+                    Some(command::SetUnset::Unset) => peer.set_daita_settings(None),
                     None => (),
                 }
 
@@ -656,27 +615,33 @@ async fn on_api_set(
             .await;
     }
 
-    if let Some(error) = device_write.error.take() {
-        tracing::error!("UAPI SET request failed: {error}");
-        return (SetResponse { errno: EINVAL }, Reconfigure::No);
+    if let Some(error) = device.error.take() {
+        return Err(error);
     }
 
-    reconfigure |= device_write.reconfigure;
-
-    // If there is no key pair, we cannot reconfigure the connection
-    if device.key_pair.is_none() {
-        reconfigure = Reconfigure::No;
-    }
-
-    (SetResponse { errno: 0 }, reconfigure)
+    Ok(())
 }
 
-fn validate_set(set: &Set) -> Result<(), i32> {
+/// Map an [`Error`] to the closest `errno` value for a UAPI response.
+fn errno(error: &Error) -> i32 {
+    match error {
+        Error::InvalidUapiArgument => EINVAL,
+        // Malformed DAITA settings (e.g. an invalid maybenot machine) are a user-input error
+        #[cfg(feature = "daita")]
+        Error::DaitaHooks(_) => EINVAL,
+        Error::Bind(io_error, _) | Error::IoError(io_error) => {
+            io_error.raw_os_error().unwrap_or(EIO)
+        }
+        _ => EIO,
+    }
+}
+
+fn validate_set(set: &Set) -> Result<(), Error> {
     if let Some(protocol_version) = &set.protocol_version
         && protocol_version != "1"
     {
         tracing::warn!("Invalid API protocol version: {protocol_version}");
-        return Err(EINVAL);
+        return Err(Error::InvalidUapiArgument);
     }
 
     let mut public_keys = HashSet::with_capacity(set.peers.len());
@@ -686,7 +651,7 @@ fn validate_set(set: &Set) -> Result<(), i32> {
         .any(|peer| !public_keys.insert(peer.peer.public_key.0))
     {
         tracing::warn!("A peer public key was specified more than once");
-        return Err(EINVAL);
+        return Err(Error::InvalidUapiArgument);
     }
 
     Ok(())
@@ -694,7 +659,7 @@ fn validate_set(set: &Set) -> Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EINVAL, validate_set};
+    use super::{Error, validate_set};
     use crate::{device::uapi::command::SetPeer, serialization::KeyBytes};
 
     #[test]
@@ -705,7 +670,10 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(validate_set(&set), Err(EINVAL));
+        assert!(matches!(
+            validate_set(&set),
+            Err(Error::InvalidUapiArgument)
+        ));
     }
 
     #[cfg(feature = "daita-uapi")]
@@ -736,10 +704,13 @@ mod tests {
     ) {
         let mut peer = SetPeer::new(*public_key.as_bytes());
         peer.peer.daita_settings = Some(settings);
-        let response = client
-            .send(super::Set::default().peer(peer))
-            .await
-            .expect("UAPI request should succeed");
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.send(super::Set::default().peer(peer)),
+        )
+        .await
+        .expect("UAPI request timed out")
+        .expect("UAPI request failed");
         let super::Response::Set(response) = response else {
             panic!("expected a set response");
         };
@@ -795,7 +766,7 @@ mod tests {
             .expect("device should build");
         assert_eq!(binds.load(Ordering::SeqCst), 1);
         let listen_port = device.read(async |device| device.listen_port()).await;
-        let original_peer = device.inner.read().await.peers[&public_key].clone();
+        let original_peer = device.inner.0.read().await.peers[&public_key].clone();
 
         set_daita(
             &client,
@@ -806,13 +777,14 @@ mod tests {
         assert_eq!(binds.load(Ordering::SeqCst), 1);
         assert!(device.peers().await[0].stats.daita.is_some());
 
+        let updated_settings = DaitaSettings {
+            max_decoy_frac: 0.25,
+            ..Default::default()
+        };
         set_daita(
             &client,
             public_key,
-            super::command::SetUnset::Set(DaitaSettings {
-                max_decoy_frac: 0.25,
-                ..Default::default()
-            }),
+            super::command::SetUnset::Set(updated_settings),
         )
         .await;
         assert_eq!(binds.load(Ordering::SeqCst), 1);
@@ -839,9 +811,9 @@ mod tests {
         );
         assert_eq!(peers[0].peer.endpoint, Some(endpoint));
         assert_eq!(peers[0].peer.allowed_ips, vec![allowed_ip]);
-        assert!(std::sync::Arc::ptr_eq(
+        assert!(Arc::ptr_eq(
             &original_peer,
-            &device.inner.read().await.peers[&public_key]
+            &device.inner.0.read().await.peers[&public_key]
         ));
     }
 

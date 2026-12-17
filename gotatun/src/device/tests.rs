@@ -216,7 +216,7 @@ async fn add_peers_rejects_duplicate_public_keys() {
     assert!(!added, "duplicate public keys must reject the entire batch");
     assert_eq!(bob.device.peers().await.len(), initial_peers);
 
-    let state = bob.device.inner.read().await;
+    let state = bob.device.inner.0.read().await;
     assert!(state.peers_by_ip.iter().all(|(routed_peer, _)| {
         state
             .peers
@@ -293,48 +293,12 @@ async fn modify_peer_preshared_key_reaches_tunnel() {
     .await;
 }
 
-/// Ensures setting a peer's preshared key via Device::update_peer propagates into its noise state
-#[tokio::test]
-#[test_log::test]
-async fn update_peer_preshared_key_reaches_tunnel() {
-    assert_peer_psk_update_reaches_tunnel(async |device: &mut mock::MockDevice, preshared_key| {
-        let mut peer = get_first_and_only_peer(device).await;
-        peer.preshared_key = Some(preshared_key.into());
-        let updated = device
-            .device
-            .update_peer(peer)
-            .await
-            .expect("update_peer should succeed");
-        assert!(updated, "peer update should affect an existing peer");
-        advance_mock_clock();
-    })
-    .await;
-}
-
 /// Ensures clearing a peer's preshared key via Device::modify_peer propagates into its noise state.
 #[tokio::test]
 #[test_log::test]
 async fn modify_peer_clear_preshared_key_reaches_tunnel() {
     assert_peer_psk_clear_reaches_tunnel(async |device: &mut mock::MockDevice| {
         set_first_peer_preshared_key(device, None).await;
-    })
-    .await;
-}
-
-/// Ensures clearing a peer's preshared key via Device::update_peer propagates into its noise state.
-#[tokio::test]
-#[test_log::test]
-async fn update_peer_clear_preshared_key_reaches_tunnel() {
-    assert_peer_psk_clear_reaches_tunnel(async |device: &mut mock::MockDevice| {
-        let mut peer = get_first_and_only_peer(device).await;
-        peer.preshared_key = None;
-        let updated = device
-            .device
-            .update_peer(peer)
-            .await
-            .expect("update_peer should succeed");
-        assert!(updated, "peer update should affect an existing peer");
-        advance_mock_clock();
     })
     .await;
 }
@@ -501,20 +465,16 @@ async fn send_and_expect_delivery(
 
 /// Send a `set` request for a peer as raw UAPI text, asserting `errno=0`.
 async fn uapi_set_peer(device: &mock::MockDevice, public_key: &[u8; 32], config: &str) {
-    use crate::device::{
-        DeviceState,
-        uapi::{
-            self,
-            command::{Request, Response},
-        },
+    use crate::device::uapi::{
+        self,
+        command::{Request, Response},
     };
-    use std::sync::Arc;
 
     let (client, server) = uapi::UapiServer::new();
-    tokio::spawn(DeviceState::handle_api(
-        Arc::downgrade(&device.device.inner),
-        server,
-    ));
+    let _uapi = crate::task::Task::spawn(
+        "test uapi",
+        uapi::handle_uapi(device.device.inner.downgrade(), server),
+    );
 
     let request: Request = format!("set=1\npublic_key={}\n{config}", hex::encode(public_key))
         .parse()
@@ -523,8 +483,8 @@ async fn uapi_set_peer(device: &mock::MockDevice, public_key: &[u8; 32], config:
     assert!(matches!(response, Response::Set(set) if set.errno == 0));
 }
 
-/// Updates to existing peers must preserve the live session, like the kernel and wireguard-go:
-/// no fields are lost, and no new handshake is triggered (#230).
+/// Updates to existing peers, including DAITA, must preserve the live session, like the kernel
+/// and wireguard-go: no fields are lost, and no new handshake is triggered (#230).
 #[tokio::test]
 #[test_log::test]
 async fn uapi_set_preserves_session() {
@@ -737,7 +697,7 @@ async fn reconfigure_while_suspended_stays_down() {
 
     alice.device.suspend().await;
 
-    // A config change that internally calls `Connection::set_up`. Reuse the same
+    // A config change that internally calls `StrongDevice::setup_connection`. Reuse the same
     // listen port so the mock's source-port addressing stays intact on resume.
     alice
         .device

@@ -25,17 +25,18 @@ mod tests;
 mod transports;
 pub mod uapi;
 
+use crate::device::configure::{StrongDevice, WeakDevice};
 use crate::noise::index_table::IndexTable;
 use builder::Nul;
 use futures::TryFutureExt;
 use std::collections::HashMap;
 use std::io::{self};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use std::ops::BitOrAssign;
-use std::sync::{Arc, Weak};
+use std::ops::{BitOrAssign, Deref};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::join;
-use tokio::sync::RwLock;
+
 use tokio::sync::{Mutex, watch};
 use tracing::{Level, instrument};
 
@@ -101,12 +102,24 @@ pub enum Error {
     /// The device has no active connection, e.g. because it is suspended
     #[error("The device has no active connection")]
     NotConnected,
+
+    /// The UAPI command format was invalid
+    #[error("The UAPI command format was invalid")]
+    InvalidUapiArgument,
 }
 
-/// A reference-counted handle to a WireGuard device.
+/// A owning handle to a shared WireGuard device. Will close device on drop.
 pub struct Device<T: DeviceTransports> {
-    inner: Arc<RwLock<DeviceState<T>>>,
+    inner: StrongDevice<T>,
     fatal_error: watch::Receiver<Option<Error>>,
+}
+
+impl<T: DeviceTransports> Deref for Device<T> {
+    type Target = StrongDevice<T>;
+
+    fn deref(&self) -> &StrongDevice<T> {
+        &self.inner
+    }
 }
 
 /// Entry point for building a [`Device`].
@@ -166,7 +179,7 @@ pub(crate) struct Connection<T: DeviceTransports> {
     buffered_udp_tx: BufferedUdpSend,
 
     /// The packet buffer pool shared by the connection's tasks and DAITA hooks.
-    #[cfg(feature = "daita")]
+    #[cfg(feature = "daita-uapi")]
     pool: PacketBufPool,
 
     /// The task that reads IPv4 traffic from the UDP socket.
@@ -179,10 +192,11 @@ pub(crate) struct Connection<T: DeviceTransports> {
     outgoing: Task,
 }
 
-impl<T: DeviceTransports> Connection<T> {
+impl<T: DeviceTransports> StrongDevice<T> {
+    /// Set up or rebuild the connection using the latest device configuration.
     #[instrument(level = Level::TRACE, skip_all, ret)]
-    pub async fn set_up(device_arc: Arc<RwLock<DeviceState<T>>>) -> Result<(), Error> {
-        let mut device = device_arc.write().await;
+    pub(crate) async fn setup_connection(&self) -> Result<(), Error> {
+        let mut device = self.0.write().await;
 
         // While suspended, no connection may be brought up: a reconfiguration
         // (adding a peer, changing the key/port, a UAPI `set=1`, ...) must not
@@ -243,7 +257,7 @@ impl<T: DeviceTransports> Connection<T> {
         let outgoing = Task::spawn(
             "handle_outgoing",
             DeviceState::handle_outgoing(
-                Arc::downgrade(&device_arc),
+                self.downgrade(),
                 buffered_ip_rx,
                 buffered_udp_tx.clone(),
                 pool.clone(),
@@ -252,12 +266,12 @@ impl<T: DeviceTransports> Connection<T> {
         );
         let timers = Task::spawn(
             "handle_timers",
-            DeviceState::handle_timers(Arc::downgrade(&device_arc), buffered_udp_tx.clone()),
+            DeviceState::handle_timers(self.downgrade(), buffered_udp_tx.clone()),
         );
         let incoming = Task::spawn(
             "handle_incoming",
             DeviceState::handle_incoming(
-                Arc::downgrade(&device_arc),
+                self.downgrade(),
                 buffered_ip_tx.clone(),
                 buffered_udp_tx.clone(),
                 buffered_udp_rx,
@@ -270,7 +284,7 @@ impl<T: DeviceTransports> Connection<T> {
         device.connection = Some(Connection {
             udp: udp_tx,
             buffered_udp_tx,
-            #[cfg(feature = "daita")]
+            #[cfg(feature = "daita-uapi")]
             pool,
             incoming,
             timers,
@@ -284,19 +298,7 @@ impl<T: DeviceTransports> Connection<T> {
 impl<T: DeviceTransports> Device<T> {
     /// Stop tunneling traffic and shut down the [`Device`].
     pub async fn stop(self) {
-        Self::stop_inner(self.inner.clone()).await
-    }
-
-    async fn stop_inner(device: Arc<RwLock<DeviceState<T>>>) {
-        tracing::debug!("Stopping device");
-
-        let mut device = device.write().await;
-
-        if let Some(api_task) = device.api.take() {
-            api_task.stop().await;
-        }
-
-        device.stop_connection().await;
+        self.inner.clone().stop().await
     }
 
     /// Suspend the device, stopping all tunnel activity.
@@ -315,7 +317,7 @@ impl<T: DeviceTransports> Device<T> {
     pub async fn suspend(&self) {
         tracing::debug!("Suspending device");
 
-        let mut device = self.inner.write().await;
+        let mut device = self.inner.0.write().await;
 
         if device.suspended {
             return;
@@ -337,7 +339,7 @@ impl<T: DeviceTransports> Device<T> {
         tracing::debug!("Resuming device");
 
         {
-            let mut device = self.inner.write().await;
+            let mut device = self.inner.0.write().await;
 
             if !device.suspended {
                 return Ok(());
@@ -356,7 +358,7 @@ impl<T: DeviceTransports> Device<T> {
             }
         }
 
-        Connection::set_up(self.inner.clone()).await
+        self.inner.setup_connection().await
     }
 
     /// Wait until there is a session with the peer with `public_key` that is not yet due for
@@ -369,7 +371,7 @@ impl<T: DeviceTransports> Device<T> {
     /// Returns [`Error::PeerNotFound`] if the peer does not exist or is removed while waiting.
     pub async fn force_handshake(&self, public_key: &x25519::PublicKey) -> Result<(), Error> {
         let mut completed = {
-            let device = self.inner.read().await;
+            let device = self.inner.0.read().await;
             let connection = device.connection.as_ref().ok_or(Error::NotConnected)?;
             let peer_arc = device.peers.get(public_key).ok_or(Error::PeerNotFound)?;
 
@@ -415,7 +417,7 @@ impl<T: DeviceTransports> Drop for Device<T> {
         };
         let device = self.inner.clone();
         handle.spawn(async move {
-            Self::stop_inner(device).await;
+            device.stop().await;
         });
     }
 }
@@ -577,12 +579,12 @@ impl<T: DeviceTransports> DeviceState<T> {
 
     #[cfg(target_os = "linux")]
     fn set_fwmark(&mut self, mark: u32) -> Result<(), Error> {
-        self.fwmark = Some(mark);
-
         if let Some(conn) = &mut self.connection {
             conn.udp.set_fwmark(mark)?;
         }
 
+        self.fwmark = Some(mark);
+        // TODO: Clean up
         // // Then on all currently connected sockets
         // for peer in self.peers.values() {
         //     if let Some(ref sock) = peer.delay_lock().endpoint().conn {
@@ -621,12 +623,12 @@ impl<T: DeviceTransports> DeviceState<T> {
     }
 
     #[instrument(level = Level::TRACE, skip_all)]
-    async fn handle_timers(device: Weak<RwLock<Self>>, udp: impl UdpSend) {
+    async fn handle_timers(device: WeakDevice<T>, udp: impl UdpSend) {
         loop {
             let Some(device) = device.upgrade() else {
                 break;
             };
-            let device = device.read().await;
+            let device = device.0.read().await;
             // Remove stale session indices.
             //
             // `device.index_table` is a singleton which identifies ongoing handshakes and active sessions.
@@ -680,7 +682,7 @@ impl<T: DeviceTransports> DeviceState<T> {
     /// Read from UDP socket, decapsulate, write to tunnel device
     #[instrument(level = Level::TRACE, skip_all)]
     async fn handle_incoming(
-        device: Weak<RwLock<Self>>,
+        device: WeakDevice<T>,
         mut tun_tx: impl IpSend,
         udp_tx: impl UdpSend,
         mut udp_rx: impl UdpRecv,
@@ -690,7 +692,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             let Some(device) = device.upgrade() else {
                 return Ok(());
             };
-            let device = device.read().await;
+            let device = device.0.read().await;
 
             let (private_key, public_key) = device.key_pair.clone().expect("Key not set");
             let rate_limiter = device.rate_limiter.clone().unwrap();
@@ -720,7 +722,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 return Ok(());
             };
 
-            let device_guard = device.read().await;
+            let device_guard = device.0.read().await;
             let peers = &device_guard.peers;
             let peer = match &parsed_packet {
                 WgKind::HandshakeInit(p) => parse_handshake_anon(&private_key, &public_key, p)
@@ -830,7 +832,7 @@ impl<T: DeviceTransports> DeviceState<T> {
     /// Read from tunnel device, encapsulate, and write to UDP socket for the corresponding peer
     #[instrument(level = Level::TRACE, skip_all)]
     async fn handle_outgoing(
-        device: Weak<RwLock<Self>>,
+        device: WeakDevice<T>,
         mut tun_rx: impl IpRecv,
         udp: impl UdpSend,
         mut packet_pool: PacketBufPool,
@@ -839,7 +841,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             let Some(device) = device.upgrade() else {
                 return Ok(());
             };
-            let device = device.read().await;
+            let device = device.0.read().await;
             device.tun_rx_mtu.clone()
         };
 
@@ -858,11 +860,11 @@ impl<T: DeviceTransports> DeviceState<T> {
                     continue;
                 };
 
-                let Some(device_arc) = device.upgrade() else {
+                let Some(device) = device.upgrade() else {
                     return Ok(());
                 };
 
-                let device_guard = device_arc.read().await;
+                let device_guard = device.0.read().await;
 
                 let Some(peer_arc) = device_guard.peers_by_ip.find(dst_addr).cloned() else {
                     if cfg!(debug_assertions) {
@@ -931,7 +933,7 @@ impl<T: DeviceTransports> Connection<T> {
         let Self {
             udp,
             buffered_udp_tx,
-            #[cfg(feature = "daita")]
+            #[cfg(feature = "daita-uapi")]
                 pool: _,
             incoming,
             timers,

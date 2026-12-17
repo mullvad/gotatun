@@ -10,21 +10,27 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Configuration and inspection interface for WireGuard devices.
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
+use tokio::sync::RwLock;
 
 use crate::device::Error;
 #[cfg(feature = "daita-uapi")]
 use crate::device::daita::DaitaSettings;
-use crate::device::{Connection, Device, DeviceState, DeviceTransports, Peer, Reconfigure};
+use crate::device::{Device, DeviceState, DeviceTransports, Peer, Reconfigure};
 use crate::noise::PresharedKey;
 use crate::noise::TimerParams;
 
 /// Read-only view of a WireGuard device for inspection.
 ///
-/// Use [`Device::read`] to obtain this handle.
+/// Use [`StrongDevice::read`] to obtain this handle.
 pub struct DeviceRead<'a, T: DeviceTransports> {
     device: &'a DeviceState<T>,
 }
@@ -69,19 +75,46 @@ pub struct PeerStats {
 
 /// Mutable view of a WireGuard device for configuration changes.
 ///
-/// Use [`Device::write`] to obtain this handle. Changes are applied when this handle is dropped.
+/// Use [`StrongDevice::write`] to obtain this handle. Changes are applied when this handle is
+/// dropped.
 pub struct DeviceWrite<'a, T: DeviceTransports> {
     device: &'a mut DeviceState<T>,
-    pub(super) reconfigure: Reconfigure,
-    set_private_key: Option<StaticSecret>,
+    reconfigure: Reconfigure,
     pub(super) error: Option<Error>,
 }
 
-#[derive(Default)]
-enum Update<T> {
+/// A sparse update to a configuration value of type `T`.
+#[derive(Debug, Default)]
+pub enum Update<T> {
+    /// Leave the current value unchanged.
     #[default]
     Ignore,
+    /// Set or clear the value.
     Set(Option<T>),
+}
+
+impl<T> Update<T> {
+    /// Return whether this update leaves the current value unchanged.
+    pub fn is_ignore(&self) -> bool {
+        matches!(self, Self::Ignore)
+    }
+
+    /// Map the value to set, or do nothing if the update is ignored or clears the value.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Update<U> {
+        match self {
+            Self::Ignore => Update::Ignore,
+            Self::Set(Some(value)) => Update::Set(Some(f(value))),
+            Self::Set(None) => Update::Set(None),
+        }
+    }
+
+    /// Set the value, if `Some`, or ignore the update if `None`. Does not clear the value.
+    pub fn maybe_set(val: Option<T>) -> Self {
+        match val {
+            Some(value) => Update::Set(Some(value)),
+            None => Update::Ignore,
+        }
+    }
 }
 
 impl<T> From<Option<T>> for Update<T> {
@@ -126,9 +159,10 @@ impl PeerMut {
         self.keepalive = keepalive.into();
     }
 
+    /// Enable, reconfigure, or disable DAITA for this peer.
     #[cfg(feature = "daita-uapi")]
-    pub(super) fn set_daita_settings(&mut self, settings: Option<DaitaSettings>) {
-        self.daita_settings = settings.into();
+    pub(super) fn set_daita_settings(&mut self, daita_settings: Option<DaitaSettings>) {
+        self.daita_settings = daita_settings.into();
     }
 
     /// Override the WireGuard timer deadlines for this peer, or restore the defaults with `None`.
@@ -170,9 +204,13 @@ impl<T: DeviceTransports> DeviceRead<'_, T> {
     }
 
     /// Return mark to use for the UDP socket(s)
-    #[cfg(target_os = "linux")]
     pub fn fwmark(&self) -> Option<u32> {
         self.device.fwmark
+    }
+
+    /// Return whether a peer with `public_key` exists.
+    pub fn contains_peer_with_key(&self, public_key: &PublicKey) -> bool {
+        self.device.peers.contains_key(public_key)
     }
 
     /// Return all peers on the device
@@ -224,16 +262,7 @@ impl<T: DeviceTransports> DeviceRead<'_, T> {
     }
 }
 
-impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
-    pub(super) fn new(device: &'a mut DeviceState<T>) -> Self {
-        Self {
-            device,
-            reconfigure: Reconfigure::No,
-            set_private_key: None,
-            error: None,
-        }
-    }
-
+impl<T: DeviceTransports> DeviceWrite<'_, T> {
     /// Change the private key of the device.
     pub async fn set_private_key(&mut self, private_key: StaticSecret) {
         self.reconfigure |= self.device.set_key(private_key).await;
@@ -260,8 +289,7 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     /// Add multiple new peers to this [`Device`].
     ///
     /// If _any_ new peer has the same public key as an existing peer or another peer in the batch,
-    /// no new peers are added and this function returns `false`. See also
-    /// [`Self::add_or_update_peers`].
+    /// no new peers are added and this function returns `false`.
     pub fn add_peers(&mut self, peers: impl IntoIterator<Item = Peer>) -> bool {
         let peers: Vec<_> = peers.into_iter().collect();
         let mut public_keys = HashSet::with_capacity(peers.len());
@@ -291,8 +319,6 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     }
 
     /// Add or update multiple peers.
-    ///
-    /// This is equivalent to calling [`Self::add_or_update_peer`] in a loop.
     pub async fn add_or_update_peers(&mut self, peers: impl IntoIterator<Item = Peer>) {
         for peer in peers {
             self.add_or_update_peer(peer).await;
@@ -325,10 +351,12 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     /// # let peer = todo!();
     /// # let public_key = todo!();
     /// device.write(async |device| {
-    ///     device.modify_peer(public_key, |peer| {
-    ///         peer.set_endpoint(None);
-    ///         peer.set_keepalive(Some(123));
-    ///     });
+    ///     device
+    ///         .modify_peer(public_key, |peer| {
+    ///             peer.set_endpoint(None);
+    ///             peer.set_keepalive(Some(123));
+    ///         })
+    ///         .await;
     /// }).await.unwrap();
     /// # };
     /// ```
@@ -440,7 +468,14 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     /// `set_fwmark(0)` will effectively unset it.
     #[cfg(target_os = "linux")]
     pub fn set_fwmark(&mut self, mark: u32) -> Result<(), Error> {
-        self.device.set_fwmark(mark)
+        self.device
+            .set_fwmark(mark)
+            .inspect_err(|error| tracing::error!("Failed to set fwmark: {error}"))
+    }
+
+    /// Return whether a peer with `public_key` exists.
+    pub fn contains_peer_with_key(&self, public_key: &PublicKey) -> bool {
+        self.as_configurator().contains_peer_with_key(public_key)
     }
 
     /// Return the private key on the device
@@ -456,7 +491,6 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     }
 
     /// Return mark to use for the UDP socket(s)
-    #[cfg(target_os = "linux")]
     pub fn fwmark(&self) -> Option<u32> {
         self.as_configurator().fwmark()
     }
@@ -474,7 +508,48 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
     }
 }
 
-impl<T: DeviceTransports> Device<T> {
+/// A weak reference to a shared device state, suitable for long-lived background tasks.
+///
+/// Unlike [`Device`], dropping this handle does not stop the device, and holding it does not keep
+/// the device alive.
+pub(crate) struct WeakDevice<T: DeviceTransports> {
+    device: Weak<RwLock<DeviceState<T>>>,
+}
+
+impl<T: DeviceTransports> WeakDevice<T> {
+    /// Upgrade to a strong handle, or return `None` if the device has been dropped.
+    pub(crate) fn upgrade(&self) -> Option<StrongDevice<T>> {
+        self.device.upgrade().map(StrongDevice::new)
+    }
+}
+
+/// A strong reference to shared device state.
+///
+/// Exposes [`Self::read`] and [`Self::write`] for reading and writing device configuration.
+///
+/// Unlike [`Device`], dropping this handle does not stop the device. This type supplies the
+/// configuration interface used by both device owners and temporarily upgraded weak handles.
+pub struct StrongDevice<T: DeviceTransports>(pub(crate) Arc<RwLock<DeviceState<T>>>);
+
+impl<T: DeviceTransports> Clone for StrongDevice<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: DeviceTransports> StrongDevice<T> {
+    /// Create a strong handle to shared device state.
+    pub(crate) fn new(device: Arc<RwLock<DeviceState<T>>>) -> Self {
+        Self(device)
+    }
+
+    /// Create a weak handle that does not keep the device alive.
+    pub(crate) fn downgrade(&self) -> WeakDevice<T> {
+        WeakDevice {
+            device: Arc::downgrade(&self.0),
+        }
+    }
+
     /// Read the configuration of a [`Device`] using a callback.
     ///
     /// The callback will have read-access to the device for the duration of the callback,
@@ -491,7 +566,7 @@ impl<T: DeviceTransports> Device<T> {
     /// # };
     /// ```
     pub async fn read<X>(&self, f: impl AsyncFnOnce(&DeviceRead<T>) -> X) -> X {
-        let state = self.inner.read().await;
+        let state = self.0.read().await;
         let configurator = DeviceRead { device: &state };
         f(&configurator).await
     }
@@ -517,22 +592,29 @@ impl<T: DeviceTransports> Device<T> {
         &self,
         f: impl AsyncFnOnce(&mut DeviceWrite<T>) -> X,
     ) -> Result<X, Error> {
-        let mut state = self.inner.write().await;
-        let mut configurator = DeviceWrite::new(&mut state);
+        let mut state = self.0.write().await;
+        let mut configurator = DeviceWrite {
+            device: &mut state,
+            reconfigure: Reconfigure::No,
+            error: None,
+        };
 
         let t = f(&mut configurator).await;
 
-        if let Some(private_key) = configurator.set_private_key {
-            configurator.reconfigure |= configurator.device.set_key(private_key).await;
+        // A connection cannot operate without a private key. If another requested
+        // change requires reconfiguration, keep the running connection in sync even
+        // if applying a peer update failed.
+        if configurator.device.key_pair.is_none() {
+            configurator.reconfigure = Reconfigure::No;
         }
 
         let error = configurator.error.take();
 
         if let Reconfigure::Yes = configurator.reconfigure {
             // TODO: don't do this elsewhere for ApiServer?
-            // FIXME: set_up acquires lock but we should reuse it
+            // FIXME: setup_connection acquires lock but we should reuse it
             drop(state);
-            Connection::set_up(self.inner.clone()).await?;
+            self.setup_connection().await?;
         }
 
         if let Some(error) = error {
@@ -542,47 +624,61 @@ impl<T: DeviceTransports> Device<T> {
         Ok(t)
     }
 
+    /// Stop tunneling traffic and shut down the device.
+    pub async fn stop(self) {
+        tracing::debug!("Stopping device");
+
+        let mut device = self.0.write().await;
+
+        if let Some(api_task) = device.api.take() {
+            api_task.stop().await;
+        }
+
+        device.stop_connection().await;
+    }
+}
+
+impl<T: DeviceTransports> Device<T> {
     /// Change the private key of the device.
     pub async fn set_private_key(&self, private_key: StaticSecret) -> Result<(), Error> {
-        self.write(async |device| {
-            device.set_private_key(private_key).await;
-        })
-        .await
+        self.inner
+            .write(async |device| {
+                device.set_private_key(private_key).await;
+            })
+            .await
     }
 
     /// Remove all peers, returning the number of peers removed.
     pub async fn clear_peers(&self) -> Result<usize, Error> {
-        self.write(async |device| device.clear_peers()).await
+        self.inner.write(async |device| device.clear_peers()).await
     }
 
     /// Add a single new peer to this [`Device`].
     ///
     /// Returns `false` if the [`Device`] already contains a peer with the same public key.
-    /// See also [`Self::add_or_update_peer`].
     pub async fn add_peer(&self, peer: Peer) -> Result<bool, Error> {
-        self.write(async |device| device.add_peer(peer)).await
+        self.inner.write(async |device| device.add_peer(peer)).await
     }
 
     /// Return all peers and peer stats for this [`Device`].
     pub async fn peers(&self) -> Vec<PeerStats> {
-        self.read(async |device| device.peers().await).await
+        self.inner.read(async |device| device.peers().await).await
     }
 
     /// Add multiple new peers to this [`Device`].
     ///
     /// If _any_ new peer has the same public key as an existing peer or another peer in the batch,
-    /// no new peers are added and this function returns `false`. See also
-    /// [`Self::add_or_update_peers`].
+    /// no new peers are added and this function returns `false`.
     pub async fn add_peers(&self, peers: impl IntoIterator<Item = Peer>) -> Result<bool, Error> {
-        self.write(async |device| device.add_peers(peers)).await
+        self.inner
+            .write(async |device| device.add_peers(peers))
+            .await
     }
 
     /// Add or update a peer.
-    ///
-    /// If a peer with the same public key already exists, it will be updated.
-    /// Otherwise, a new peer is added.
     pub async fn add_or_update_peer(&self, peer: Peer) -> Result<(), Error> {
-        self.write(async |device| device.add_or_update_peer(peer).await)
+        self.inner
+            .write(async |device| device.add_or_update_peer(peer).await)
             .await
     }
 
@@ -591,7 +687,8 @@ impl<T: DeviceTransports> Device<T> {
         &mut self,
         peers: impl IntoIterator<Item = Peer>,
     ) -> Result<(), Error> {
-        self.write(async |device| device.add_or_update_peers(peers).await)
+        self.inner
+            .write(async |device| device.add_or_update_peers(peers).await)
             .await
     }
 
@@ -600,7 +697,8 @@ impl<T: DeviceTransports> Device<T> {
     /// All fields of the peer will be overwritten. Returns `false` if no peer with this public key
     /// exists. See also [`Self::add_or_update_peer`] and [`Self::modify_peer`].
     pub async fn update_peer(&self, peer: Peer) -> Result<bool, Error> {
-        self.write(async |device| device.update_peer(peer).await)
+        self.inner
+            .write(async |device| device.update_peer(peer).await)
             .await
     }
 
@@ -611,7 +709,7 @@ impl<T: DeviceTransports> Device<T> {
     /// ```
     /// use gotatun::device::Device;
     /// # async {
-    /// # let device: Device<gotatun::device::DefaultDeviceTransports> = todo!();
+    /// # let mut device: Device<gotatun::device::DefaultDeviceTransports> = todo!();
     /// # let public_key = todo!();
     /// device.modify_peer(public_key, |peer| {
     ///     peer.set_endpoint(None);
@@ -624,7 +722,8 @@ impl<T: DeviceTransports> Device<T> {
         public_key: &PublicKey,
         f: impl FnOnce(&mut PeerMut),
     ) -> Result<bool, Error> {
-        self.write(async |device| device.modify_peer(public_key, f).await)
+        self.inner
+            .write(async |device| device.modify_peer(public_key, f).await)
             .await
     }
 
@@ -632,13 +731,15 @@ impl<T: DeviceTransports> Device<T> {
     ///
     /// Returns `false` if no peer with `public_key` exists.
     pub async fn remove_peer(&self, public_key: &PublicKey) -> Result<bool, Error> {
-        self.write(async |device| device.remove_peer(public_key).await)
+        self.inner
+            .write(async |device| device.remove_peer(public_key).await)
             .await
     }
 
     /// Change the listen port of the UDP socket of this [`Device`].
     pub async fn set_listen_port(&self, port: u16) -> Result<(), Error> {
-        self.write(async |device| device.set_listen_port(port))
+        self.inner
+            .write(async |device| device.set_listen_port(port))
             .await
     }
 
@@ -647,6 +748,8 @@ impl<T: DeviceTransports> Device<T> {
     /// `set_fwmark(0)` will effectively unset it.
     #[cfg(target_os = "linux")]
     pub async fn set_fwmark(&self, mark: u32) -> Result<(), Error> {
-        self.write(async |device| device.set_fwmark(mark)).await?
+        self.inner
+            .write(async |device| device.set_fwmark(mark))
+            .await?
     }
 }

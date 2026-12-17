@@ -268,6 +268,23 @@ impl Peer {
     }
 }
 
+/// Convert a device peer to its UAPI representation, as used in `get` responses.
+impl From<crate::device::Peer> for Peer {
+    fn from(peer: crate::device::Peer) -> Self {
+        Self {
+            public_key: KeyBytes(*peer.public_key.as_bytes()),
+            preshared_key: peer
+                .preshared_key()
+                .map(|key| SetUnset::Set(KeyBytes(*key.as_bytes()))),
+            endpoint: peer.endpoint,
+            persistent_keepalive_interval: peer.keepalive,
+            allowed_ip: peer.allowed_ips,
+            #[cfg(feature = "daita-uapi")]
+            daita_settings: peer.daita_settings.map(SetUnset::Set),
+        }
+    }
+}
+
 impl SetPeer {
     /// Create a new [`SetPeer`] with only the peer's `public_key` set.
     pub fn new(public_key: impl Into<KeyBytes>) -> Self {

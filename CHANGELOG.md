@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply DAITA settings on the live connection instead of rebinding UDP sockets, and stop DAITA
   hooks before a connection is rebuilt. This avoids `EADDRINUSE` during DAITA updates and
   unnecessary connection rebinds. Fixes #233.
+- Return `EINVAL` for malformed UAPI requests, and continue serving the connection instead of
+  disconnecting without a response.
+- Only cache a configured `fwmark` after it has been successfully applied to the UDP sockets.
 
 ## [0.11.0] - 2026-12-08
 ### Added
