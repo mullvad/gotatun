@@ -174,9 +174,38 @@ impl PeerState {
     }
 
     #[cfg(feature = "daita-uapi")]
-    pub(super) fn set_daita_settings(&mut self, daita_settings: Option<DaitaSettings>) {
+    pub(crate) async fn set_daita_settings<T: super::DeviceTransports>(
+        &mut self,
+        daita_settings: Option<DaitaSettings>,
+        peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>,
+        connection: Option<&super::Connection<T>>,
+        tun_rx_mtu: MtuWatcher,
+    ) -> Result<(), super::Error> {
+        let new_daita = match (daita_settings.clone(), connection) {
+            (Some(settings), Some(connection)) => Some(DaitaHooks::new(
+                settings,
+                std::sync::Arc::downgrade(peer),
+                tun_rx_mtu,
+                connection.buffered_udp_tx.clone(),
+                connection.pool.clone(),
+            )?),
+            _ => None,
+        };
+
         self.daita_settings = daita_settings;
-        self.daita = None;
+        let old_daita = std::mem::replace(&mut self.daita, new_daita);
+        if let Some(old_daita) = old_daita {
+            old_daita.stop().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "daita")]
+    pub(crate) async fn stop_daita(peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>) {
+        let daita = peer.lock().await.daita.take();
+        if let Some(daita) = daita {
+            daita.stop().await;
+        }
     }
 
     #[cfg(feature = "daita")]
