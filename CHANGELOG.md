@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Preserve established sessions when a peer is updated through UAPI `set`. Existing peers are
+  now updated in place instead of being removed and recreated, matching the behavior of the kernel
+  and wireguard-go. Fixes #230.
 
 ## [0.11.0] - 2026-12-08
 ### Added
