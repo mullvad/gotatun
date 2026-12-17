@@ -656,6 +656,11 @@ async fn on_api_set(
             .await;
     }
 
+    if let Some(error) = device_write.error.take() {
+        tracing::error!("UAPI SET request failed: {error}");
+        return (SetResponse { errno: EINVAL }, Reconfigure::No);
+    }
+
     reconfigure |= device_write.reconfigure;
 
     // If there is no key pair, we cannot reconfigure the connection
@@ -701,6 +706,197 @@ mod tests {
         };
 
         assert_eq!(validate_set(&set), Err(EINVAL));
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    struct CountingUdpFactory<F> {
+        inner: F,
+        binds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    impl<F: crate::udp::UdpTransportFactory> crate::udp::UdpTransportFactory for CountingUdpFactory<F> {
+        type Send = F::Send;
+        type Recv = F::Recv;
+
+        async fn bind(
+            &mut self,
+            params: &crate::udp::UdpTransportFactoryParams,
+        ) -> std::io::Result<(Self::Send, Self::Recv)> {
+            self.binds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.bind(params).await
+        }
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    async fn set_daita(
+        client: &super::UapiClient,
+        public_key: gotatun_crypto::x25519::PublicKey,
+        settings: super::command::SetUnset<crate::device::daita::DaitaSettings>,
+    ) {
+        let mut peer = SetPeer::new(*public_key.as_bytes());
+        peer.peer.daita_settings = Some(settings);
+        let response = client
+            .send(super::Set::default().peer(peer))
+            .await
+            .expect("UAPI request should succeed");
+        let super::Response::Set(response) = response else {
+            panic!("expected a set response");
+        };
+        assert_eq!(response.errno, 0);
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    #[tokio::test]
+    async fn daita_set_updates_peer_without_rebinding() {
+        use std::{
+            net::{Ipv4Addr, Ipv6Addr},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        use crate::{
+            device::{DeviceBuilder, Peer, daita::DaitaSettings, tests::mock},
+            udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6},
+        };
+        use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+        use ipnetwork::IpNetwork;
+
+        let (mock_tun, _app_tx, _app_rx) = mock::mock_tun();
+        let (udp_v4, _network_v4) = UdpChannelV4::new_pair(8);
+        let (udp_v6, _network_v6) = UdpChannelV6::new_pair(8);
+        let udp = UdpChannelFactory::new(Ipv4Addr::LOCALHOST, udp_v4, Ipv6Addr::LOCALHOST, udp_v6);
+        let binds = Arc::new(AtomicUsize::new(0));
+        let udp = CountingUdpFactory {
+            inner: udp,
+            binds: binds.clone(),
+        };
+
+        let private_key = StaticSecret::random();
+        let public_key = PublicKey::from(&StaticSecret::random());
+        let endpoint = "127.0.0.1:51820".parse().unwrap();
+        let allowed_ip: IpNetwork = "10.0.0.1/32".parse().unwrap();
+        let (client, server) = super::UapiServer::new();
+        let device = DeviceBuilder::new()
+            .with_private_key(private_key)
+            .with_ip(mock_tun)
+            .with_udp(udp)
+            .with_listen_port(51820)
+            .with_peer(
+                Peer::new(public_key)
+                    .with_endpoint(endpoint)
+                    .with_allowed_ip(allowed_ip),
+            )
+            .with_uapi(server)
+            .build()
+            .await
+            .expect("device should build");
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+        let listen_port = device.read(async |device| device.listen_port()).await;
+        let original_peer = device.inner.read().await.peers[&public_key].clone();
+
+        set_daita(
+            &client,
+            public_key,
+            super::command::SetUnset::Set(DaitaSettings::default()),
+        )
+        .await;
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+        assert!(device.peers().await[0].stats.daita.is_some());
+
+        set_daita(
+            &client,
+            public_key,
+            super::command::SetUnset::Set(DaitaSettings {
+                max_decoy_frac: 0.25,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            device.peers().await[0]
+                .peer
+                .daita_settings
+                .as_ref()
+                .unwrap()
+                .max_decoy_frac,
+            0.25
+        );
+
+        set_daita(&client, public_key, super::command::SetUnset::Unset).await;
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+        let peers = device.peers().await;
+        assert!(peers[0].peer.daita_settings.is_none());
+        assert!(peers[0].stats.daita.is_none());
+
+        // The peer was updated in place, and the same socket was kept throughout.
+        assert_eq!(
+            device.read(async |device| device.listen_port()).await,
+            listen_port
+        );
+        assert_eq!(peers[0].peer.endpoint, Some(endpoint));
+        assert_eq!(peers[0].peer.allowed_ips, vec![allowed_ip]);
+        assert!(std::sync::Arc::ptr_eq(
+            &original_peer,
+            &device.inner.read().await.peers[&public_key]
+        ));
+    }
+
+    #[cfg(feature = "daita-uapi")]
+    #[tokio::test]
+    async fn daita_reconfiguration_releases_listen_socket() {
+        use crate::{
+            device::{DeviceBuilder, Peer, daita::DaitaSettings, tests::mock},
+            udp::socket::UdpSocketFactory,
+        };
+        use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+        let (mock_tun, _app_tx, _app_rx) = mock::mock_tun();
+        let private_key = StaticSecret::random();
+        let public_key = PublicKey::from(&StaticSecret::random());
+        let (client, server) = super::UapiServer::new();
+        let device = DeviceBuilder::new()
+            .with_private_key(private_key)
+            .with_ip(mock_tun)
+            .with_udp(UdpSocketFactory::default())
+            .with_listen_port(0)
+            .with_peer(Peer::new(public_key).with_endpoint("127.0.0.1:51820".parse().unwrap()))
+            .with_uapi(server)
+            .build()
+            .await
+            .expect("device should build");
+        let listen_port = device.read(async |device| device.listen_port()).await;
+
+        set_daita(
+            &client,
+            public_key,
+            super::command::SetUnset::Set(DaitaSettings::default()),
+        )
+        .await;
+
+        device
+            .set_private_key(StaticSecret::random())
+            .await
+            .expect("reconfiguration should release the old UDP socket");
+        assert_eq!(
+            device.read(async |device| device.listen_port()).await,
+            listen_port
+        );
+        assert!(device.peers().await[0].stats.daita.is_some());
+
+        device.suspend().await;
+        device
+            .resume()
+            .await
+            .expect("resume should release the old UDP socket");
+        assert_eq!(
+            device.read(async |device| device.listen_port()).await,
+            listen_port
+        );
+        assert!(device.peers().await[0].stats.daita.is_some());
     }
 }
 

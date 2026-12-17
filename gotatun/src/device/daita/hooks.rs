@@ -143,6 +143,15 @@ impl DaitaHooks {
         })
     }
 
+    pub(crate) async fn stop(self) {
+        let Self {
+            _actions_task,
+            _events_task,
+            ..
+        } = self;
+        tokio::join!(_actions_task.stop(), _events_task.stop());
+    }
+
     /// Map an outgoing data packet before encapsulation, padding it to constant size.
     ///
     /// Note:
