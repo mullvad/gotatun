@@ -101,4 +101,9 @@ impl Peer {
         self.danger_timer_params = Some(timer_params);
         self
     }
+
+    /// Return the peer's preshared key, if configured.
+    pub fn preshared_key(&self) -> Option<&PresharedKey> {
+        self.preshared_key.as_ref()
+    }
 }

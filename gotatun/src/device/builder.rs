@@ -14,18 +14,18 @@ use std::{collections::HashSet, sync::Arc};
 use gotatun_crypto::x25519::StaticSecret;
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::device::Error;
+use crate::device::uapi;
 use crate::noise::index_table::IndexTable;
 #[cfg(feature = "tun")]
 use crate::tun::tun_async_device::TunDevice;
+use crate::{device::Error, task::Task};
 use crate::{
     device::{Device, DeviceState, allowed_ips::AllowedIps, peer::Peer, uapi::UapiServer},
-    task::Task,
     tun::{IpRecv, IpSend},
     udp::{UdpTransportFactory, socket::UdpSocketFactory},
 };
 
-use super::Connection;
+use super::configure::StrongDevice;
 
 /// Uninitialized [`DeviceBuilder`] transport parameter.
 pub struct Nul;
@@ -208,7 +208,7 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
 
     /// Add a [`Peer`] to this WireGuard device. May be called multiple times.
     ///
-    /// Peers can also be added using [`Device::write`].
+    /// Peers can also be added using [`StrongDevice::write`].
     pub fn with_peer(mut self, peer: Peer) -> Self {
         self.peers.push(peer);
         self
@@ -216,7 +216,7 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
 
     /// Add multiple [`Peer`] to this WireGuard device. May be called multiple times.
     ///
-    /// Peers can also be added using [`Device::write`].
+    /// Peers can also be added using [`StrongDevice::write`].
     pub fn with_peers(mut self, peers: impl IntoIterator<Item = Peer>) -> Self {
         self.peers.extend(peers);
         self
@@ -305,17 +305,16 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
             state.add_peer(peer);
         }
 
-        let inner = Arc::new(RwLock::new(state));
+        let inner = StrongDevice::new(Arc::new(RwLock::new(state)));
 
         if let Some(uapi) = self.uapi {
-            inner.try_write().expect("lock is not taken").api = Some(Task::spawn(
-                "uapi",
-                DeviceState::handle_api(Arc::downgrade(&inner), uapi),
-            ))
+            let device = inner.downgrade();
+            inner.0.try_write().expect("lock is not taken").api =
+                Some(Task::spawn("uapi", uapi::handle_uapi(device, uapi)));
         }
 
         if has_peers {
-            Connection::set_up(inner.clone()).await?;
+            inner.setup_connection().await?;
         }
 
         Ok(Device { inner, fatal_error })

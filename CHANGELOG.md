@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.12.0] - 2026-12-17
+
+### Changed
+- Replace `uapi::command::SetUnset` with `configure::Update` for UAPI fields that can be set,
+  cleared, or left unchanged, such as `fwmark` and `preshared_key`.
+- `DeviceWrite::modify_peer` now returns `Result<bool, Error>` so peer-update failures,
+  particularly DAITA initialization failures, are reported to the caller.
+- `DeviceWrite::add_or_update_peer` now accepts a public key and a `PeerMut`, and returns
+  `Result<(), Error>` for peer-initialization failures.
+- `BufferedUdpSend` is now generic over its underlying `UdpSend` implementation. It forwards
+  `local_addr` and `set_fwmark` to that sender.
+
+### Removed
+- Remove `Device::read` and `Device::write`. Access the same configuration interface through
+  `StrongDevice`, which `Device` dereferences to.
+- Remove `Device::update_peer`, `Device::add_or_update_peer`, `Device::add_or_update_peers`,
+  `DeviceWrite::update_peer`, and `DeviceWrite::add_or_update_peers`. Use `add_peer` or
+  `modify_peer` instead.
+
 ### Fixed
 - Preserve established sessions when a peer is updated through UAPI `set`. Existing peers are
   now updated in place instead of being removed and recreated, matching the behavior of the kernel
@@ -14,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Apply DAITA settings on the live connection instead of rebinding UDP sockets, and stop DAITA
   hooks before a connection is rebuilt. This avoids `EADDRINUSE` during DAITA updates and
   unnecessary connection rebinds. Fixes #233.
+- Return `EINVAL` for malformed UAPI requests, and continue serving the connection instead of
+  disconnecting without a response.
+- Only cache a configured `fwmark` after it has been successfully applied to the UDP sockets.
 
 ## [0.11.0] - 2026-12-08
 ### Added
