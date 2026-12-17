@@ -166,7 +166,7 @@ pub(crate) struct Connection<T: DeviceTransports> {
     buffered_udp_tx: BufferedUdpSend,
 
     /// The packet buffer pool shared by the connection's tasks and DAITA hooks.
-    #[cfg(feature = "daita")]
+    #[cfg(feature = "daita-uapi")]
     pool: PacketBufPool,
 
     /// The task that reads IPv4 traffic from the UDP socket.
@@ -270,7 +270,7 @@ impl<T: DeviceTransports> Connection<T> {
         device.connection = Some(Connection {
             udp: udp_tx,
             buffered_udp_tx,
-            #[cfg(feature = "daita")]
+            #[cfg(feature = "daita-uapi")]
             pool,
             incoming,
             timers,
@@ -931,7 +931,7 @@ impl<T: DeviceTransports> Connection<T> {
         let Self {
             udp,
             buffered_udp_tx,
-            #[cfg(feature = "daita")]
+            #[cfg(feature = "daita-uapi")]
                 pool: _,
             incoming,
             timers,
