@@ -37,7 +37,7 @@ pub mod command;
 
 use super::{Connection, DeviceState, Reconfigure};
 use crate::device::DeviceTransports;
-#[cfg(feature = "daita-uapi")]
+use crate::device::configure::DeviceWrite;
 use crate::device::uapi::command::SetUnset;
 use crate::serialization::KeyBytes;
 use command::{Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse};
@@ -595,6 +595,8 @@ async fn on_api_set(
         let _ = new_fwmark;
     }
 
+    let mut device_write = DeviceWrite::new(device);
+
     for peer in peers {
         let SetPeer {
             peer:
@@ -615,77 +617,46 @@ async fn on_api_set(
         let public_key = PublicKey::from(public_key.0);
 
         if remove {
-            // Completely remove a peer
-            device.remove_peer(&public_key).await;
+            device_write.remove_peer(&public_key).await;
             continue;
         }
 
-        if update_only && !device.peers.contains_key(&public_key) {
-            continue;
+        if !update_only {
+            device_write.add_peer(crate::device::Peer::new(public_key));
         }
 
-        let mut new_peer = match device.remove_peer(&public_key).await {
-            None => {
-                // New peer
-                crate::device::Peer::new(public_key)
-            }
-            Some(old_peer) => {
-                // Take existing peer
-                let peer = old_peer.lock().await;
-
-                crate::device::Peer {
-                    public_key,
-                    preshared_key: peer.preshared_key().cloned(),
-                    endpoint: peer.endpoint().addr,
-                    keepalive: peer.persistent_keepalive(),
-                    allowed_ips: if replace_allowed_ips {
-                        vec![]
-                    } else {
-                        // Keep old allowed IPs if requested
-                        peer.allowed_ips().collect()
-                    },
-                    #[cfg(feature = "daita")]
-                    daita_settings: peer.daita_settings().cloned(),
-                    danger_timer_params: Some(peer.tunnel.timer_params().clone()),
+        device_write
+            .modify_peer(&public_key, |peer| {
+                if let Some(endpoint) = endpoint {
+                    peer.set_endpoint(Some(endpoint));
                 }
-            }
-        };
 
-        if let Some(endpoint) = endpoint {
-            new_peer.endpoint = Some(endpoint);
-        }
+                if let Some(keepalive) = persistent_keepalive_interval {
+                    peer.set_keepalive(Some(keepalive));
+                }
 
-        if let Some(keepalive) = persistent_keepalive_interval {
-            new_peer.keepalive = Some(keepalive);
-        }
+                match preshared_key {
+                    Some(SetUnset::Set(psk)) => peer.set_preshared_key(Some(psk.0.into())),
+                    Some(SetUnset::Unset) => peer.set_preshared_key(None),
+                    None => (),
+                }
 
-        match preshared_key {
-            Some(command::SetUnset::Set(psk)) => {
-                new_peer.preshared_key = Some(psk.0.into());
-            }
-            Some(command::SetUnset::Unset) => {
-                new_peer.preshared_key = None;
-            }
-            None => (),
-        }
+                #[cfg(feature = "daita-uapi")]
+                match daita_settings {
+                    Some(SetUnset::Set(settings)) => peer.set_daita_settings(Some(settings)),
+                    Some(SetUnset::Unset) => peer.set_daita_settings(None),
+                    None => (),
+                }
 
-        #[cfg(feature = "daita-uapi")]
-        match daita_settings {
-            Some(SetUnset::Set(settings)) => {
-                new_peer.daita_settings = Some(settings);
-                reconfigure |= Reconfigure::Yes;
-            }
-            Some(SetUnset::Unset) => {
-                new_peer.daita_settings = None;
-                reconfigure |= Reconfigure::Yes;
-            }
-            None => (),
-        }
-
-        new_peer.allowed_ips.extend(allowed_ip);
-
-        device.add_peer(new_peer);
+                if replace_allowed_ips {
+                    peer.clear_allowed_ips();
+                }
+                peer.add_allowed_ips(allowed_ip);
+            })
+            .await;
     }
+
+    reconfigure |= device_write.reconfigure;
 
     // If there is no key pair, we cannot reconfigure the connection
     if device.key_pair.is_none() {

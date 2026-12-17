@@ -173,6 +173,12 @@ impl PeerState {
         self.daita_settings.as_ref()
     }
 
+    #[cfg(feature = "daita-uapi")]
+    pub(super) fn set_daita_settings(&mut self, daita_settings: Option<DaitaSettings>) {
+        self.daita_settings = daita_settings;
+        self.daita = None;
+    }
+
     #[cfg(feature = "daita")]
     pub fn daita(&self) -> Option<&DaitaHooks> {
         self.daita.as_ref()

@@ -499,6 +499,113 @@ async fn send_and_expect_delivery(
     assert_eq!(received.as_bytes(), packet.as_bytes());
 }
 
+/// Send a `set` request for a peer as raw UAPI text, asserting `errno=0`.
+async fn uapi_set_peer(device: &mock::MockDevice, public_key: &[u8; 32], config: &str) {
+    use crate::device::{
+        DeviceState,
+        uapi::{
+            self,
+            command::{Request, Response},
+        },
+    };
+    use std::sync::Arc;
+
+    let (client, server) = uapi::UapiServer::new();
+    tokio::spawn(DeviceState::handle_api(
+        Arc::downgrade(&device.device.inner),
+        server,
+    ));
+
+    let request: Request = format!("set=1\npublic_key={}\n{config}", hex::encode(public_key))
+        .parse()
+        .expect("valid UAPI request");
+    let response = client.send(request).await.expect("UAPI server is running");
+    assert!(matches!(response, Response::Set(set) if set.errno == 0));
+}
+
+/// Updates to existing peers must preserve the live session, like the kernel and wireguard-go:
+/// no fields are lost, and no new handshake is triggered (#230).
+#[tokio::test]
+#[test_log::test]
+async fn uapi_set_preserves_session() {
+    let (alice, mut bob, eve) = mock::device_pair().await;
+    let inits = std::pin::pin!(eve.wg_handshake_init());
+    let packet = mock::packet(b"Hello!");
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    let peer_key = get_first_and_only_peer(&alice).await.public_key;
+    uapi_set_peer(
+        &alice,
+        peer_key.as_bytes(),
+        &format!(
+            "update_only=true\npreshared_key={}\nendpoint=10.0.0.3:1234\n\
+             persistent_keepalive_interval=25\nreplace_allowed_ips=true\n\
+             allowed_ip=192.168.0.0/24\n",
+            "a5".repeat(32),
+        ),
+    )
+    .await;
+
+    let peer = get_first_and_only_peer(&alice).await;
+    assert_eq!(peer.preshared_key.unwrap().as_bytes(), &[0xa5; 32]);
+    assert_eq!(peer.endpoint, Some("10.0.0.3:1234".parse().unwrap()));
+    assert_eq!(peer.keepalive, Some(25));
+    assert_eq!(peer.allowed_ips, ["192.168.0.0/24".parse().unwrap()]);
+    // Bob lacks the 0xa5 PSK, so delivery only succeeds on the preserved transport session.
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    // `update_only` must not add an unknown peer.
+    uapi_set_peer(
+        &alice,
+        &[0x42; 32],
+        "update_only=true\npersistent_keepalive_interval=99\n",
+    )
+    .await;
+    assert_eq!(alice.device.peers().await.len(), 1);
+
+    // A new peer can be added and then removed again.
+    let extra_key = [0x43; 32];
+    uapi_set_peer(
+        &alice,
+        &extra_key,
+        "endpoint=10.0.0.4:5678\nallowed_ip=10.2.0.0/16\n",
+    )
+    .await;
+    let peers = alice.device.peers().await;
+    assert_eq!(peers.len(), 2);
+    let extra = peers
+        .iter()
+        .find(|p| p.peer.public_key.as_bytes() == &extra_key)
+        .expect("new peer should exist");
+    assert_eq!(extra.peer.endpoint, Some("10.0.0.4:5678".parse().unwrap()));
+    assert_eq!(extra.peer.allowed_ips, ["10.2.0.0/16".parse().unwrap()]);
+    uapi_set_peer(&alice, &extra_key, "remove=true\n").await;
+    assert_eq!(alice.device.peers().await.len(), 1);
+
+    uapi_set_peer(
+        &alice,
+        peer_key.as_bytes(),
+        &format!(
+            "preshared_key={}\npersistent_keepalive_interval=0\nallowed_ip=10.1.0.0/16\n",
+            "00".repeat(32),
+        ),
+    )
+    .await;
+
+    let peer = get_first_and_only_peer(&alice).await;
+    assert!(peer.preshared_key.is_none());
+    assert_eq!(peer.keepalive, None);
+    assert_eq!(peer.allowed_ips.len(), 2);
+    for ip in ["10.1.0.0/16", "192.168.0.0/24"] {
+        assert!(peer.allowed_ips.contains(&ip.parse().unwrap()));
+    }
+    send_and_expect_delivery(&alice, &mut bob, &packet).await;
+
+    alice.device.stop().await;
+    bob.device.stop().await;
+    assert_eq!(inits.count().await, 1);
+}
+
 /// [`Device::suspend`] stops all traffic; [`Device::resume`] restores it with a fresh handshake.
 #[tokio::test]
 #[test_log::test]
