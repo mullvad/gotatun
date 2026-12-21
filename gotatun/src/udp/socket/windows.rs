@@ -163,6 +163,16 @@ impl UdpSend for super::UdpSocket {
     }
 }
 
+fn is_recoverable_recv_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        // WSAEMSGSIZE: oversized datagram was truncated and discarded by Winsock.
+        // WSAECONNRESET / WSAENETRESET: ICMP port-unreachable or TTL-expired reported
+        // on an unconnected UDP socket from a prior send.
+        Some(WinSock::WSAEMSGSIZE | WinSock::WSAECONNRESET | WinSock::WSAENETRESET)
+    )
+}
+
 impl super::UdpSocket {
     async fn recv_datagram(&self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
         let mut buf = pool.get();
@@ -172,9 +182,7 @@ impl super::UdpSocket {
                     buf.truncate(n);
                     return Ok((buf, self.map_src(src)));
                 }
-                // Winsock discards the remainder of an oversized datagram. The socket
-                // remains usable; never pass its truncated contents to the protocol.
-                Err(err) if err.raw_os_error() == Some(WinSock::WSAEMSGSIZE) => {
+                Err(err) if is_recoverable_recv_error(&err) => {
                     tokio::task::yield_now().await;
                 }
                 Err(err) => return Err(err),
@@ -238,11 +246,20 @@ mod gro {
             let socket = self.socket();
             recv_buf.gro_buf.resize(MAX_COALESCED_SIZE, 0);
 
-            let msg = socket
-                .async_io(Interest::READABLE, || {
-                    recvmsg(recv_buf.gro_buf.as_mut_slice(), &mut recv_buf.cmsg, socket)
-                })
-                .await?;
+            let msg = loop {
+                match socket
+                    .async_io(Interest::READABLE, || {
+                        recvmsg(recv_buf.gro_buf.as_mut_slice(), &mut recv_buf.cmsg, socket)
+                    })
+                    .await
+                {
+                    Ok(msg) => break msg,
+                    Err(err) if is_recoverable_recv_error(&err) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
 
             let src = self.map_src(msg.source_addr);
 
@@ -579,3 +596,53 @@ pub static MAX_GSO_SEGMENTS: LazyLock<usize> = LazyLock::new(|| {
         _ => 1,
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn recv_from_survives_icmp_port_unreachable() {
+        let mut receiver = UdpSocket::bind(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            Default::default(),
+        )
+        .expect("bind receiver");
+        let receiver_addr = receiver.local_addr().expect("receiver local_addr");
+
+        // Grab an unused loopback port so sending to it triggers ICMP port unreachable
+        // (reported as WSAECONNRESET on Windows).
+        let closed_port = {
+            let temp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind temp");
+            temp.local_addr().expect("temp local_addr")
+        };
+
+        let mut pool = PacketBufPool::new(4);
+        let mut probe = pool.get();
+        probe.buf_mut().extend_from_slice(b"ping");
+        receiver
+            .send_to(probe, closed_port)
+            .await
+            .expect("send to closed port");
+
+        // Give Windows a moment to deliver the loopback ICMP error before sending a real packet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
+        let sender_addr = sender.local_addr().expect("sender local_addr");
+        sender
+            .send_to(b"hello", receiver_addr)
+            .expect("send valid datagram");
+
+        let (packet, src) =
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut pool))
+                .await
+                .expect("recv_from timed out")
+                .expect("recv_from should skip WSAECONNRESET and receive the next datagram");
+
+        assert_eq!(src, sender_addr);
+        assert_eq!(&packet[..], b"hello");
+    }
+}
