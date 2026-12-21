@@ -17,7 +17,7 @@ use gotatun::device::uapi::UapiServer;
 use gotatun::device::{DefaultDeviceTransports, Device, DeviceBuilder};
 use gotatun::tun::tun_async_device::TunDevice;
 use std::fs::File;
-use std::future::{Future, pending};
+use std::future::Future;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -59,6 +59,8 @@ struct Args {
     #[clap(long, env = "WG_TUN_NAME_FILE")]
     tun_name_file: Option<String>,
 }
+
+static TUN_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub fn main() {
     if let Err(e) = run() {
@@ -191,40 +193,32 @@ async fn wait_for_shutdown(mut device: Device<DefaultDeviceTransports>) {
 /// Watch out for gotatun socket being unlinked - signals a wg-quick down event.
 async fn wait_for_wg_down() -> Result<()> {
     cfg_select! {
-        not(target_os = "macos") => pending().await,
+        not(target_os = "macos") => std::future::pending().await,
         target_os = "macos" => {
-    use notify::recommended_watcher;
-    use tokio::sync::mpsc;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tokio::task::spawn_blocking(move || {
+                use notify::{Event, RecursiveMode, Result, Watcher, recommended_watcher};
+                let (watch_tx, watch_rx) = std::sync::mpsc::channel::<Result<Event>>();
+                let mut watcher = recommended_watcher(watch_tx).expect("TODO: Do not panic");
 
-    let (tx, rx) = mpsc::new();
-    tokio::task::spawn_blocking(move || {
-        use notify::{Event, RecursiveMode, Result};
-        let (watch_tx, watch_rx) = std::sync::mpsc::channel::<Result<Event>>;
-        let mut watcher = recommended_watcher(watch_tx);
-
-        let sock_path = Path::new("."); // TODO
-        watcher.watch(sock_path, RecursiveMode::Recursive)?;
-        for res in watch_rx {
-            match res {
-                Ok(event) => {
-                    break;
-                }
-                Err(err) => {
-                    log::error!("{err}");
+                let sock_path = TUN_FILE.get().expect("TODO: Panic");
+                if let Err(err) = watcher.watch(sock_path, RecursiveMode::Recursive) {
+                    error!("{err}");
                     return;
                 }
-            }
-        }
-        if let Err(err) = tx.blocking_send(()).is_err {
-            log::error!("{err}");
-            break;
-        }
-    });
+                if let Some(Err(err)) = watch_rx.into_iter().next() {
+                    error!("{err}");
+                    return;
+                }
+                if let Err(err) = tx.blocking_send(()) {
+                    error!("{err}");
+                }
+            });
 
-    let () = rx.await;
-    Ok(())
-
-
+            let Some(()) = rx.recv().await else {
+                panic!("TODO: Return error");
+            };
+            Ok(())
         }
     }
 }
@@ -245,9 +239,14 @@ async fn setup_device(args: Args) -> eyre::Result<Device<DefaultDeviceTransports
     // wg-quick uses this to find the interface
     #[cfg(target_os = "macos")]
     if let Some(tun_name_file) = args.tun_name_file {
-        tokio::fs::write(tun_name_file, &tun_name)
+        use std::str::FromStr;
+
+        tokio::fs::write(&tun_name_file, &tun_name)
             .await
             .context("Failed to write to tun-name-file")?;
+        TUN_FILE
+            .set(PathBuf::from_str(&tun_name_file).expect("TODO: Panic"))
+            .expect("TODO: Panic");
     }
 
     let uapi = UapiServer::default_unix_socket(&tun_name, socket_uid, socket_gid)
