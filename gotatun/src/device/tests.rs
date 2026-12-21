@@ -758,3 +758,146 @@ async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) 
         eavesdrop
     };
 }
+
+/// Re-running `Connection::set_up` back-to-back on the same bound port must wait
+/// for old buffered UDP send/receive tasks to drop their sockets so rebinding does
+/// not fail with `EADDRINUSE`.
+#[tokio::test]
+#[test_log::test]
+async fn rebind_same_port_does_not_fail_with_addr_in_use() {
+    use crate::device::{Connection, DeviceBuilder, Peer};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    #[cfg_attr(not(feature = "daita"), expect(unused_mut))]
+    let mut peer = Peer::new(PublicKey::from(&StaticSecret::random()));
+    #[cfg(feature = "daita")]
+    {
+        peer.daita_settings = Some(crate::device::daita::DaitaSettings::default());
+    }
+
+    let device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(peer)
+        .build()
+        .await
+        .expect("create device");
+
+    let port = device.read(async |d| d.listen_port()).await;
+    assert_ne!(port, 0);
+
+    for attempt in 0..10 {
+        Connection::set_up(device.inner.clone())
+            .await
+            .unwrap_or_else(|e| panic!("rebind attempt {attempt} failed: {e}"));
+        assert_eq!(device.read(async |d| d.listen_port()).await, port);
+    }
+
+    device.stop().await;
+}
+
+/// Enabling or clearing `daita_settings` via UAPI `set` on an active device must
+/// update DAITA hooks in place without rebinding the UDP socket.
+#[cfg(feature = "daita-uapi")]
+#[tokio::test]
+#[test_log::test]
+async fn uapi_set_daita_settings_does_not_rebind_socket() {
+    use crate::device::{
+        DeviceBuilder, Peer, Reconfigure,
+        daita::DaitaSettings,
+        uapi::{
+            command::{Peer as ApiPeer, Set, SetPeer, SetUnset},
+            on_api_set,
+        },
+    };
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    let peer_key = PublicKey::from(&StaticSecret::random());
+
+    let device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(Peer::new(peer_key))
+        .build()
+        .await
+        .expect("create device");
+
+    let port = device.read(async |d| d.listen_port()).await;
+
+    // Enable DAITA via UAPI set without changing listen_port/private_key/fwmark.
+    let set_enable = Set {
+        peers: vec![
+            SetPeer::builder()
+                .peer(
+                    ApiPeer::builder()
+                        .public_key(peer_key.to_bytes())
+                        .daita_settings(SetUnset::Set(DaitaSettings::default()))
+                        .build(),
+                )
+                .build(),
+        ],
+        ..Default::default()
+    };
+
+    let (resp, reconfigure) = {
+        let mut guard = device.inner.write().await;
+        on_api_set(set_enable, &mut guard).await
+    };
+    assert_eq!(resp.errno, 0);
+    assert!(reconfigure == Reconfigure::No);
+    assert_eq!(device.read(async |d| d.listen_port()).await, port);
+
+    {
+        let guard = device.inner.read().await;
+        let peer_state = guard
+            .peers
+            .get(&peer_key)
+            .expect("peer present")
+            .lock()
+            .await;
+        assert!(peer_state.daita_settings().is_some());
+        assert!(peer_state.daita.is_some());
+    }
+
+    // Subsequent UAPI update (e.g. unsetting DAITA) also succeeds without rebinding.
+    let set_disable = Set {
+        peers: vec![
+            SetPeer::builder()
+                .peer(
+                    ApiPeer::builder()
+                        .public_key(peer_key.to_bytes())
+                        .daita_settings(SetUnset::Unset)
+                        .build(),
+                )
+                .build(),
+        ],
+        ..Default::default()
+    };
+
+    let (resp, reconfigure) = {
+        let mut guard = device.inner.write().await;
+        on_api_set(set_disable, &mut guard).await
+    };
+    assert_eq!(resp.errno, 0);
+    assert!(reconfigure == Reconfigure::No);
+
+    {
+        let guard = device.inner.read().await;
+        let peer_state = guard
+            .peers
+            .get(&peer_key)
+            .expect("peer present")
+            .lock()
+            .await;
+        assert!(peer_state.daita_settings().is_none());
+        assert!(peer_state.daita.is_none());
+    }
+
+    device.stop().await;
+}

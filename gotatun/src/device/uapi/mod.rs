@@ -545,7 +545,7 @@ async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetRespon
 }
 
 /// Handle a [Set] request.
-async fn on_api_set(
+pub(super) async fn on_api_set(
     set: Set,
     device: &mut DeviceState<impl DeviceTransports>,
 ) -> (SetResponse, Reconfigure) {
@@ -616,7 +616,15 @@ async fn on_api_set(
 
         if remove {
             // Completely remove a peer
-            device.remove_peer(&public_key).await;
+            let old_peer = device.remove_peer(&public_key).await;
+            #[cfg(feature = "daita")]
+            if let Some(old_peer) = old_peer
+                && let Some(daita) = old_peer.lock().await.daita.take()
+            {
+                daita.stop().await;
+            }
+            #[cfg(not(feature = "daita"))]
+            drop(old_peer);
             continue;
         }
 
@@ -631,9 +639,12 @@ async fn on_api_set(
             }
             Some(old_peer) => {
                 // Take existing peer
-                let peer = old_peer.lock().await;
+                #[cfg_attr(not(feature = "daita"), expect(unused_mut))]
+                let mut peer = old_peer.lock().await;
+                #[cfg(feature = "daita")]
+                let old_daita = peer.daita.take();
 
-                crate::device::Peer {
+                let cloned = crate::device::Peer {
                     public_key,
                     preshared_key: peer.preshared_key().cloned(),
                     endpoint: peer.endpoint().addr,
@@ -647,7 +658,13 @@ async fn on_api_set(
                     #[cfg(feature = "daita")]
                     daita_settings: peer.daita_settings().cloned(),
                     danger_timer_params: Some(peer.tunnel.timer_params().clone()),
+                };
+                drop(peer);
+                #[cfg(feature = "daita")]
+                if let Some(daita) = old_daita {
+                    daita.stop().await;
                 }
+                cloned
             }
         };
 
@@ -673,11 +690,9 @@ async fn on_api_set(
         match daita_settings {
             Some(SetUnset::Set(settings)) => {
                 new_peer.daita_settings = Some(settings);
-                reconfigure |= Reconfigure::Yes;
             }
             Some(SetUnset::Unset) => {
                 new_peer.daita_settings = None;
-                reconfigure |= Reconfigure::Yes;
             }
             None => (),
         }
@@ -690,6 +705,29 @@ async fn on_api_set(
     // If there is no key pair, we cannot reconfigure the connection
     if device.key_pair.is_none() {
         reconfigure = Reconfigure::No;
+    }
+
+    // Start DAITA on any newly added or updated peers in place when the existing
+    // connection stays up, avoiding an unnecessary UDP socket teardown/rebind.
+    #[cfg(feature = "daita")]
+    if reconfigure == Reconfigure::No
+        && let Some(conn) = &device.connection
+    {
+        for peer_arc in device.peers.values() {
+            let needs_start = peer_arc.lock().await.daita.is_none();
+            if needs_start
+                && let Err(err) = crate::device::peer_state::PeerState::maybe_start_daita(
+                    peer_arc,
+                    conn.pool.clone(),
+                    device.tun_rx_mtu.clone(),
+                    conn.buffered_udp_tx.clone(),
+                )
+                .await
+            {
+                tracing::warn!("Failed to initialize DAITA hooks: {err}");
+                return (SetResponse { errno: EINVAL }, Reconfigure::No);
+            }
+        }
     }
 
     (SetResponse { errno: 0 }, reconfigure)
