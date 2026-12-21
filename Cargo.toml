@@ -46,6 +46,7 @@ maybenot = "2.2.2"
 mimalloc = { version = "0.1", default-features = false }
 mock_instant = "0.6"
 nix = { version = "0.31", default-features = false }
+notify = { version = "9.0.1", default-features = false }
 parking_lot = "0.12.5"
 pcap-file = "2.0.0"
 portable-atomic = { version = "1", features = ["fallback"] }

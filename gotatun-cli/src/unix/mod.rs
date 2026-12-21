@@ -17,7 +17,7 @@ use gotatun::device::uapi::UapiServer;
 use gotatun::device::{DefaultDeviceTransports, Device, DeviceBuilder};
 use gotatun::tun::tun_async_device::TunDevice;
 use std::fs::File;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -181,10 +181,52 @@ async fn wait_for_shutdown(mut device: Device<DefaultDeviceTransports>) {
         _ = device.wait() => error!("An error occurred. Shutting down."),
         _ = sigint.recv() => info!("SIGINT received"),
         _ = sigterm.recv() => info!("SIGTERM received"),
+        _ = wait_for_wg_down() => info!("WireGuard socket was unlinked"),
     }
 
     info!("GotaTun is shutting down");
     device.stop().await;
+}
+
+/// Watch out for gotatun socket being unlinked - signals a wg-quick down event.
+async fn wait_for_wg_down() -> Result<()> {
+    cfg_select! {
+        not(target_os = "macos") => pending().await,
+        target_os = "macos" => {
+    use notify::recommended_watcher;
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = mpsc::new();
+    tokio::task::spawn_blocking(move || {
+        use notify::{Event, RecursiveMode, Result};
+        let (watch_tx, watch_rx) = std::sync::mpsc::channel::<Result<Event>>;
+        let mut watcher = recommended_watcher(watch_tx);
+
+        let sock_path = Path::new("."); // TODO
+        watcher.watch(sock_path, RecursiveMode::Recursive)?;
+        for res in watch_rx {
+            match res {
+                Ok(event) => {
+                    break;
+                }
+                Err(err) => {
+                    log::error!("{err}");
+                    return;
+                }
+            }
+        }
+        if let Err(err) = tx.blocking_send(()).is_err {
+            log::error!("{err}");
+            break;
+        }
+    });
+
+    let () = rx.await;
+    Ok(())
+
+
+        }
+    }
 }
 
 /// Create and configure wireguard tunnel

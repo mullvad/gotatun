@@ -47,6 +47,9 @@ tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { workspace = true, features = ["macos_kqueue"] }
+
 [features]
 default = ["aws-lc-rs"]
 # Use the `aws-lc-rs` crate as the AEAD backend. Default.
