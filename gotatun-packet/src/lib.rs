@@ -123,12 +123,7 @@ pub struct Packet<Kind: ?Sized = [u8], A: Allocator = Global> {
 }
 
 struct PacketInner<A: Allocator = Global> {
-    // TODO: Replace `_return_to_pool` with `alloc`.
     buf: Vec<u8, A>,
-
-    // If the [BytesMut] was allocated by a [PacketBufPool], this will return the buffer to be
-    // re-used later.
-    _return_to_pool: Option<ReturnToPool>,
 }
 
 /// Plain ol' data. A helper trait for types that can be cast to/from bytes.
@@ -167,10 +162,7 @@ impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized, A: Allocator> 
         let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
         buf.extend_from_slice(bytes);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData::<T>,
         }
     }
@@ -184,10 +176,7 @@ impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T, Glob
         let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
         buf.extend_from_slice(bytes);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData::<T>,
         }
     }
@@ -276,10 +265,7 @@ impl Default for Packet<[u8]> {
         // TODO: Allow custom allocator.
         let buf = Vec::new_in(std::alloc::Global);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData,
         }
     }
@@ -290,14 +276,11 @@ impl Packet<[u8]> {
     ///
     /// This is used internally by [`PacketBufPool`] to create packets that are
     /// automatically returned to the pool when dropped.
-    pub fn new_from_pool(return_to_pool: ReturnToPool, bytes: BytesMut) -> Self {
+    pub fn new_from_pool(_return_to_pool: ReturnToPool, bytes: BytesMut) -> Self {
         let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
         buf.extend_from_slice(&bytes);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: Some(return_to_pool),
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData::<[u8]>,
         }
     }
@@ -308,10 +291,7 @@ impl Packet<[u8]> {
         buf.extend_from_slice(&bytes);
         debug_assert_eq!(bytes.as_bytes(), buf.as_bytes());
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData::<[u8]>,
         }
     }
@@ -323,10 +303,7 @@ impl<A: Allocator> Packet<[u8], A> {
         let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
         buf.extend_from_slice(&bytes);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData::<[u8]>,
         }
     }
@@ -579,16 +556,13 @@ where
 }
 
 impl<Kind: ?Sized> Clone for Packet<Kind> {
-    /// This clone will cause an allocation and will not return the buffer to the pool.
+    /// This clone will cause an allocation.
     fn clone(&self) -> Self {
         let bytes = &self.inner.buf;
         let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
         buf.clone_from_slice(bytes);
         Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None, // Clone does not return to pool
-            },
+            inner: PacketInner { buf },
             _kind: PhantomData,
         }
     }
