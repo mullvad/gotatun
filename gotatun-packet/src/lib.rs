@@ -148,9 +148,9 @@ impl<T: IntoBytes + KnownLayout + Immutable + ?Sized, A: Allocator> Packet<T, A>
     }
 }
 
-impl<T: IntoBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
+impl<T: IntoBytes + KnownLayout + Immutable + ?Sized, A: Allocator> Packet<T, A> {
     /// Discard the type of this packet and treat it as a pile of bytes.
-    pub fn into_bytes(self) -> Packet<[u8]> {
+    pub fn into_bytes(self) -> Packet<[u8], A> {
         self.cast()
     }
 
@@ -258,10 +258,10 @@ impl<P: IntoBytes + KnownLayout + Immutable + Unaligned> From<Packet<P>> for Pac
      [ Ip ]  [Ipv4] [ left];
      [ Ip ]  [Ipv6] [right];
 )]
-impl TryFrom<Packet<FromType>> for Packet<ToType> {
+impl<A: Allocator> TryFrom<Packet<FromType, A>> for Packet<ToType, A> {
     type Error = eyre::Report;
 
-    fn try_from(packet: Packet<FromType>) -> Result<Self, Self::Error> {
+    fn try_from(packet: Packet<FromType, A>) -> Result<Self, Self::Error> {
         packet.try_into_ipvx()?.either_fn().ok_or_else(|| {
             eyre!(
                 "Expected {} but found another IP version",
@@ -315,6 +315,21 @@ impl Packet<[u8]> {
             _kind: PhantomData::<[u8]>,
         }
     }
+}
+
+impl<A: Allocator> Packet<[u8], A> {
+    /// Allocate a new packet using the provided allocator.
+    pub fn new_in(bytes: BytesMut, alloc: A) -> Self {
+        let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
+        buf.extend_from_slice(&bytes);
+        Self {
+            inner: PacketInner {
+                buf,
+                _return_to_pool: None,
+            },
+            _kind: PhantomData::<[u8]>,
+        }
+    }
 
     /// See [`Vec::truncate`].
     #[inline(always)]
@@ -329,7 +344,7 @@ impl Packet<[u8]> {
     }
 
     /// Get direct mutable access to the backing buffer.
-    pub fn buf_mut(&mut self) -> &mut Vec<u8> {
+    pub fn buf_mut(&mut self) -> &mut Vec<u8, A> {
         &mut self.inner.buf
     }
 
@@ -341,7 +356,7 @@ impl Packet<[u8]> {
     /// # Errors
     ///
     /// Returns [`Err`] if this packet is smaller than [`Ipv4Header::LEN`] bytes.
-    pub fn try_into_ip(self) -> eyre::Result<Packet<Ip>> {
+    pub fn try_into_ip(self) -> eyre::Result<Packet<Ip, A>> {
         let decoder = IpDecoder {
             version: false,
             min_length: true,
@@ -361,27 +376,12 @@ impl Packet<[u8]> {
     /// - The packet is smaller than the minimum header length.
     /// - The IPv4 packet is smaller than [`Ipv4Header::total_len`].
     /// - The IPv6 payload is smaller than [`Ipv6Header::payload_length`].
-    pub fn try_into_ipvx(self) -> eyre::Result<Either<Packet<Ipv4>, Packet<Ipv6>>> {
+    pub fn try_into_ipvx(self) -> eyre::Result<Either<Packet<Ipv4, A>, Packet<Ipv6, A>>> {
         self.try_into_ip()?.try_into_ipvx()
     }
 }
 
-impl<A: Allocator> Packet<[u8], A> {
-    /// Allocate a new packet using the provided allocator.
-    pub fn new_in(bytes: BytesMut, alloc: A) -> Self {
-        let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
-        buf.extend_from_slice(&bytes);
-        Self {
-            inner: PacketInner {
-                buf,
-                _return_to_pool: None,
-            },
-            _kind: PhantomData::<[u8]>,
-        }
-    }
-}
-
-impl Packet<Ip> {
+impl<A: Allocator> Packet<Ip, A> {
     /// Try to cast this [`Ip`] packet into either an [`Ipv4`] or [`Ipv6`] packet.
     ///
     /// The buffer will be truncated to [`Ipv4Header::total_len`] or [`Ipv6Header::total_length`].
@@ -392,7 +392,7 @@ impl Packet<Ip> {
     /// - The IP version field is `4` or `6`
     /// - The IPv4 packet is smaller than [`Ipv4Header::total_len`].
     /// - The IPv6 payload is smaller than [`Ipv6Header::payload_length`].
-    pub fn try_into_ipvx(self) -> eyre::Result<Either<Packet<Ipv4>, Packet<Ipv6>>> {
+    pub fn try_into_ipvx(self) -> eyre::Result<Either<Packet<Ipv4, A>, Packet<Ipv6, A>>> {
         match self.header.version() {
             4 => {
                 // NOTE: We do not validate the checksum here due to the fact that the Poly1305 tag
@@ -424,7 +424,7 @@ impl Packet<Ip> {
     }
 }
 
-impl Packet<Ipv4> {
+impl<A: Allocator> Packet<Ipv4, A> {
     /// Try to cast this [`Ipv4`] packet into an [`Udp`] packet.
     ///
     /// Returns `Packet<Ipv4<Udp>>` if the packet is a valid, non-fragmented IPv4 UDP packet.
@@ -435,7 +435,7 @@ impl Packet<Ipv4> {
     /// - next_protocol is not UDP
     /// - the packet is a fragment
     /// - UDP length is invalid
-    pub fn try_into_udp(self) -> eyre::Result<Packet<Ipv4<Udp>>> {
+    pub fn try_into_udp(self) -> eyre::Result<Packet<Ipv4<Udp>, A>> {
         let decoder = Ipv4PayloadDecoder {
             ip_next_protocol: true,
             dont_fragment: true,
@@ -457,7 +457,7 @@ impl Packet<Ipv4> {
     /// - next_protocol is not TCP
     /// - the packet is a fragment
     /// - TCP data_offset is invalid
-    pub fn try_into_tcp(self) -> eyre::Result<Packet<Ipv4<Tcp>>> {
+    pub fn try_into_tcp(self) -> eyre::Result<Packet<Ipv4<Tcp>, A>> {
         let decoder = Ipv4PayloadDecoder {
             ip_next_protocol: true,
             dont_fragment: true,
@@ -470,7 +470,7 @@ impl Packet<Ipv4> {
     }
 }
 
-impl Packet<Ipv6> {
+impl<A: Allocator> Packet<Ipv6, A> {
     /// Try to cast this [`Ipv6`] packet into an [`Udp`] packet.
     ///
     /// # Errors
@@ -478,7 +478,7 @@ impl Packet<Ipv6> {
     /// - buffer size is too small
     /// - next_protocol is not UDP
     /// - UDP length is invalid
-    pub fn try_into_udp(self) -> eyre::Result<Packet<Ipv6<Udp>>> {
+    pub fn try_into_udp(self) -> eyre::Result<Packet<Ipv6<Udp>, A>> {
         let decoder = Ipv6PayloadDecoder {
             ip_next_protocol: true,
             inner: UdpDecoder {
@@ -496,7 +496,7 @@ impl Packet<Ipv6> {
     /// - buffer size is too small
     /// - next_protocol is not TCP
     /// - TCP data_offset is invalid
-    pub fn try_into_tcp(self) -> eyre::Result<Packet<Ipv6<Tcp>>> {
+    pub fn try_into_tcp(self) -> eyre::Result<Packet<Ipv6<Tcp>, A>> {
         let decoder = Ipv6PayloadDecoder {
             ip_next_protocol: true,
             inner: TcpDecoder {
@@ -508,9 +508,9 @@ impl Packet<Ipv6> {
     }
 }
 
-impl<T: PoD + ?Sized> Packet<Ipv4<T>> {
+impl<T: PoD + ?Sized, A: Allocator> Packet<Ipv4<T>, A> {
     /// Strip the IPv4 header and return the payload.
-    pub fn into_payload(mut self) -> Packet<T> {
+    pub fn into_payload(mut self) -> Packet<T, A> {
         debug_assert_eq!(
             self.header.ihl() as usize * 4,
             Ipv4Header::LEN,
@@ -521,24 +521,24 @@ impl<T: PoD + ?Sized> Packet<Ipv4<T>> {
         self.cast::<T>()
     }
 }
-impl<T: PoD + ?Sized> Packet<Ipv6<T>> {
+impl<T: PoD + ?Sized, A: Allocator> Packet<Ipv6<T>, A> {
     /// Strip the IPv6 header and return the payload.
-    pub fn into_payload(mut self) -> Packet<T> {
+    pub fn into_payload(mut self) -> Packet<T, A> {
         // TODO: Can this be optimized ?
         self.inner.buf.drain(..Ipv6Header::LEN);
         self.cast::<T>()
     }
 }
-impl<T: PoD + ?Sized> Packet<Udp<T>> {
+impl<T: PoD + ?Sized, A: Allocator> Packet<Udp<T>, A> {
     /// Strip the UDP header and return the payload.
-    pub fn into_payload(mut self) -> Packet<T> {
+    pub fn into_payload(mut self) -> Packet<T, A> {
         // TODO: Can this be optimized ?
         self.inner.buf.drain(..UdpHeader::LEN);
         self.cast::<T>()
     }
 }
 
-impl<Kind> Deref for Packet<Kind>
+impl<Kind, A: Allocator> Deref for Packet<Kind, A>
 where
     Kind: FromBytes + KnownLayout + Immutable + Unaligned + ?Sized,
 {

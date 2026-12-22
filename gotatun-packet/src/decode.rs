@@ -9,6 +9,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+extern crate alloc;
+
+use alloc::alloc::Allocator;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::Packet;
@@ -56,7 +59,10 @@ where
     /// Try to decode the `Packet<Src>` packet as `Packet<Dst>`.
     ///
     /// See also: [`Self::decode_ref`], [`Self::decode_mut`].
-    fn decode_owned(&self, source: Packet<Src>) -> Result<Packet<Dst>, DecodeError>
+    fn decode_owned<A: Allocator>(
+        &self,
+        source: Packet<Src, A>,
+    ) -> Result<Packet<Dst, A>, DecodeError>
     where
         Src: PoD,
         Dst: PoD,
