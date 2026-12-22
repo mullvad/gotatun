@@ -74,6 +74,7 @@ pub struct DeviceWrite<'a, T: DeviceTransports> {
     device: &'a mut DeviceState<T>,
     pub(super) reconfigure: Reconfigure,
     set_private_key: Option<StaticSecret>,
+    pub(super) error: Option<Error>,
 }
 
 #[derive(Default)]
@@ -229,6 +230,7 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
             device,
             reconfigure: Reconfigure::No,
             set_private_key: None,
+            error: None,
         }
     }
 
@@ -356,6 +358,21 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
             daita_settings,
         } = peer_mut;
 
+        #[cfg(feature = "daita-uapi")]
+        if let Update::Set(daita_settings) = daita_settings
+            && let Err(error) = existing_peer
+                .set_daita_settings(
+                    daita_settings,
+                    &existing_peer_arc,
+                    self.device.connection.as_ref(),
+                    self.device.tun_rx_mtu.clone(),
+                )
+                .await
+        {
+            self.error.get_or_insert(error);
+            return true;
+        }
+
         if let Update::Set(preshared_key) = preshared_key {
             existing_peer.tunnel.set_preshared_key(preshared_key);
         }
@@ -368,12 +385,6 @@ impl<'a, T: DeviceTransports> DeviceWrite<'a, T> {
             existing_peer
                 .tunnel
                 .dangerously_set_timer_params(timer_params.unwrap_or_default());
-        }
-
-        #[cfg(feature = "daita-uapi")]
-        if let Update::Set(daita_settings) = daita_settings {
-            existing_peer.set_daita_settings(daita_settings);
-            self.reconfigure = Reconfigure::Yes;
         }
 
         if let Update::Set(addr) = endpoint {
@@ -515,11 +526,17 @@ impl<T: DeviceTransports> Device<T> {
             configurator.reconfigure |= configurator.device.set_key(private_key).await;
         }
 
+        let error = configurator.error.take();
+
         if let Reconfigure::Yes = configurator.reconfigure {
             // TODO: don't do this elsewhere for ApiServer?
             // FIXME: set_up acquires lock but we should reuse it
             drop(state);
             Connection::set_up(self.inner.clone()).await?;
+        }
+
+        if let Some(error) = error {
+            return Err(error);
         }
 
         Ok(t)

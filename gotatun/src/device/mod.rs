@@ -162,6 +162,13 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
 pub(crate) struct Connection<T: DeviceTransports> {
     udp: <T::UdpTransportFactory as UdpTransportFactory>::Send,
 
+    /// A buffered clone of `udp`, used when starting DAITA hooks on a live connection.
+    buffered_udp_tx: BufferedUdpSend,
+
+    /// The packet buffer pool shared by the connection's tasks and DAITA hooks.
+    #[cfg(feature = "daita-uapi")]
+    pool: PacketBufPool,
+
     /// The task that reads IPv4 traffic from the UDP socket.
     incoming: Task,
 
@@ -188,10 +195,7 @@ impl<T: DeviceTransports> Connection<T> {
 
         let pool = PacketBufPool::new_lazy(MAX_PACKET_BUFS);
 
-        // clean up existing connection
-        if let Some(conn) = device.connection.take() {
-            conn.stop().await;
-        }
+        device.stop_connection().await;
 
         let (udp_tx, udp_rx) = device.open_listen_socket().await?;
 
@@ -255,7 +259,7 @@ impl<T: DeviceTransports> Connection<T> {
             DeviceState::handle_incoming(
                 Arc::downgrade(&device_arc),
                 buffered_ip_tx.clone(),
-                buffered_udp_tx,
+                buffered_udp_tx.clone(),
                 buffered_udp_rx,
                 pool.clone(),
             )
@@ -265,6 +269,9 @@ impl<T: DeviceTransports> Connection<T> {
         debug_assert!(device.connection.is_none());
         device.connection = Some(Connection {
             udp: udp_tx,
+            buffered_udp_tx,
+            #[cfg(feature = "daita-uapi")]
+            pool,
             incoming,
             timers,
             outgoing,
@@ -289,9 +296,7 @@ impl<T: DeviceTransports> Device<T> {
             api_task.stop().await;
         }
 
-        if let Some(connection) = device.connection.take() {
-            connection.stop().await;
-        }
+        device.stop_connection().await;
     }
 
     /// Suspend the device, stopping all tunnel activity.
@@ -316,9 +321,7 @@ impl<T: DeviceTransports> Device<T> {
             return;
         }
 
-        if let Some(connection) = device.connection.take() {
-            connection.stop().await;
-        }
+        device.stop_connection().await;
 
         device.suspended = true;
     }
@@ -435,6 +438,17 @@ impl BitOrAssign for Reconfigure {
 }
 
 impl<T: DeviceTransports> DeviceState<T> {
+    async fn stop_connection(&mut self) {
+        #[cfg(feature = "daita")]
+        for peer in self.peers.values() {
+            PeerState::stop_daita(peer).await;
+        }
+
+        if let Some(connection) = self.connection.take() {
+            connection.stop().await;
+        }
+    }
+
     async fn remove_peer(&mut self, pub_key: &x25519::PublicKey) -> Option<Arc<Mutex<PeerState>>> {
         if let Some(peer) = self.peers.remove(pub_key) {
             // Remove all session index entries that point to this peer
@@ -916,11 +930,17 @@ impl<T: DeviceTransports> Connection<T> {
     async fn stop(self) {
         let Self {
             udp,
+            buffered_udp_tx,
+            #[cfg(feature = "daita-uapi")]
+                pool: _,
             incoming,
             timers,
             outgoing,
         } = self;
         drop(udp);
+
+        // Dropping the buffered sender aborts its send task
+        drop(buffered_udp_tx);
 
         join!(incoming.stop(), timers.stop(), outgoing.stop(),);
     }

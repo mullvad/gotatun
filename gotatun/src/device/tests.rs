@@ -601,6 +601,19 @@ async fn uapi_set_preserves_session() {
     }
     send_and_expect_delivery(&alice, &mut bob, &packet).await;
 
+    // Enabling DAITA must also leave the existing session intact.
+    #[cfg(feature = "daita-uapi")]
+    {
+        uapi_set_peer(&alice, peer_key.as_bytes(), "daita_enable=1\n").await;
+        assert!(
+            get_first_and_only_peer(&alice)
+                .await
+                .daita_settings
+                .is_some()
+        );
+        send_and_expect_delivery(&alice, &mut bob, &packet).await;
+    }
+
     alice.device.stop().await;
     bob.device.stop().await;
     assert_eq!(inits.count().await, 1);
