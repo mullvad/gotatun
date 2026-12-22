@@ -517,7 +517,13 @@ impl<T: PoD + ?Sized, A: Allocator> Packet<Ipv4<T>, A> {
             "IPv4 header length must be 20 bytes (IHL = 5)"
         );
         // TODO: Can this be optimized ?
-        self.inner.buf.drain(..Ipv4Header::LEN);
+        // Note: This is ~equiv buf.advance(Ipv4Header::LEN).
+        {
+            self.inner.buf.copy_within(Ipv4Header::LEN.., 0);
+            self.inner
+                .buf
+                .truncate(self.inner.buf.len() - Ipv4Header::LEN);
+        }
         self.cast::<T>()
     }
 }
@@ -525,7 +531,13 @@ impl<T: PoD + ?Sized, A: Allocator> Packet<Ipv6<T>, A> {
     /// Strip the IPv6 header and return the payload.
     pub fn into_payload(mut self) -> Packet<T, A> {
         // TODO: Can this be optimized ?
-        self.inner.buf.drain(..Ipv6Header::LEN);
+        // Note: This is ~equiv buf.advance(Ipv6Header::LEN).
+        {
+            self.inner.buf.copy_within(Ipv6Header::LEN.., 0);
+            self.inner
+                .buf
+                .truncate(self.inner.buf.len() - Ipv6Header::LEN);
+        }
         self.cast::<T>()
     }
 }
@@ -533,7 +545,13 @@ impl<T: PoD + ?Sized, A: Allocator> Packet<Udp<T>, A> {
     /// Strip the UDP header and return the payload.
     pub fn into_payload(mut self) -> Packet<T, A> {
         // TODO: Can this be optimized ?
-        self.inner.buf.drain(..UdpHeader::LEN);
+        // Note: This is ~equiv buf.advance(UdpHeader::LEN).
+        {
+            self.inner.buf.copy_within(UdpHeader::LEN.., 0);
+            self.inner
+                .buf
+                .truncate(self.inner.buf.len() - UdpHeader::LEN);
+        }
         self.cast::<T>()
     }
 }
