@@ -32,7 +32,7 @@ either = "1.15.0"
 etherparse = "0.13"
 eyre = "0.6.12"
 futures = "0.3.31"
-gotatun = { path = "./gotatun", version = "0.11.0", default-features = false }
+gotatun = { path = "./gotatun", version = "0.12.0", default-features = false }
 gotatun-crypto = { path = "gotatun-crypto", version = "0.1.0", default-features = false }
 gotatun-noise = { path = "gotatun-noise", version = "0.1.0", default-features = false }
 gotatun-packet = { path = "gotatun-packet", version = "0.1.0" }

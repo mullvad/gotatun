@@ -23,6 +23,7 @@ use eyre::{WrapErr, bail, ensure, eyre};
 use ipnetwork::IpNetwork;
 use typed_builder::TypedBuilder;
 
+use crate::device::configure::Update;
 use crate::serialization::KeyBytes;
 
 #[cfg(feature = "daita-uapi")]
@@ -134,8 +135,8 @@ pub struct Set {
 
     /// The fwmark of the interface. The value may 0, in which case it indicates that the fwmark
     /// should be removed.
-    #[builder(default, setter(strip_option, into))]
-    pub fwmark: Option<SetUnset<NonZero<u32>>>,
+    #[builder(default, setter(into))]
+    pub fwmark: Update<NonZero<u32>>,
 
     /// This indicates that the subsequent peers (perhaps an empty list) should replace any
     /// existing peers, rather than append to the existing peer list.
@@ -182,16 +183,6 @@ pub struct SetResponse {
     pub errno: i32,
 }
 
-/// A configuration value which may be either set to something, or explicitly unset.
-#[derive(Debug)]
-pub enum SetUnset<T> {
-    /// Set the value to `T`
-    Set(T),
-
-    /// Set the value to nothing.
-    Unset,
-}
-
 /// Peer configuration for a WireGuard device.
 #[derive(TypedBuilder, Debug)]
 #[non_exhaustive]
@@ -202,8 +193,8 @@ pub struct Peer {
 
     /// The preshared-key of the previously added peer entry. The value may be all zero in the case
     /// of a set operation, in which case it indicates that the preshared-key should be removed.
-    #[builder(default, setter(strip_option, into))]
-    pub preshared_key: Option<SetUnset<KeyBytes>>,
+    #[builder(default, setter(into))]
+    pub preshared_key: Update<KeyBytes>,
 
     /// The value for this key is either `IP:port` for IPv4 or `[IP]:port` for IPv6, indicating the
     /// endpoint of the previously added peer entry.
@@ -223,8 +214,8 @@ pub struct Peer {
 
     /// DAITA settings for this peer.
     #[cfg(feature = "daita-uapi")]
-    #[builder(default, setter(strip_option, into))]
-    pub daita_settings: Option<SetUnset<DaitaSettings>>,
+    #[builder(default, setter(into))]
+    pub daita_settings: Update<DaitaSettings>,
 }
 
 impl From<Set> for Request {
@@ -252,12 +243,12 @@ impl Peer {
     pub fn new(public_key: impl Into<KeyBytes>) -> Self {
         Self {
             public_key: public_key.into(),
-            preshared_key: None,
+            preshared_key: Update::Ignore,
             endpoint: None,
             persistent_keepalive_interval: None,
             allowed_ip: vec![],
             #[cfg(feature = "daita-uapi")]
-            daita_settings: None,
+            daita_settings: Update::Ignore,
         }
     }
 
@@ -265,6 +256,28 @@ impl Peer {
     pub fn with_endpoint(mut self, endpoint: impl Into<SocketAddr>) -> Self {
         self.endpoint = Some(endpoint.into());
         self
+    }
+}
+
+impl From<crate::device::Peer> for Peer {
+    /// Convert a device peer to its UAPI representation, as used in `get` responses.
+    ///
+    /// Absent values map to [`Update::Ignore`], so that the corresponding lines are omitted from the
+    /// response, rather than being serialized as explicit unsets.
+    fn from(peer: crate::device::Peer) -> Self {
+        Self {
+            public_key: KeyBytes(*peer.public_key.as_bytes()),
+            preshared_key: peer.preshared_key().map_or(Update::Ignore, |key| {
+                Update::Set(Some(KeyBytes(*key.as_bytes())))
+            }),
+            endpoint: peer.endpoint,
+            persistent_keepalive_interval: peer.keepalive,
+            allowed_ip: peer.allowed_ips,
+            #[cfg(feature = "daita-uapi")]
+            daita_settings: peer
+                .daita_settings
+                .map_or(Update::Ignore, |settings| Update::Set(Some(settings))),
+        }
     }
 }
 
@@ -346,6 +359,16 @@ macro_rules! opt_to_key_and_display {
     };
 }
 
+/// Like `opt_to_key_and_display!`, but for an `Update` field.
+///
+/// An `Update::Ignore` field is omitted from the output, while `Update::Set(None)` serializes
+/// as an explicit unset (`<key>=`) and `Update::Set(Some(value))` as `<key>=<value>`.
+macro_rules! update_to_key_and_display {
+    ($i:ident) => {
+        (!$i.is_ignore()).then_some((stringify!($i), $i as &dyn Display))
+    };
+}
+
 impl Display for GetResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let GetResponse {
@@ -406,7 +429,7 @@ impl Display for GetPeer {
 
         let fields = [
             opt_to_key_and_display!(public_key),
-            opt_to_key_and_display!(preshared_key),
+            update_to_key_and_display!(preshared_key),
             opt_to_key_and_display!(endpoint),
             opt_to_key_and_display!(persistent_keepalive_interval),
             opt_to_key_and_display!(last_handshake_time_sec),
@@ -430,7 +453,7 @@ impl Display for GetPeer {
         );
 
         #[cfg(feature = "daita-uapi")]
-        if let Some(SetUnset::Set(daita)) = daita_settings {
+        if let Update::Set(Some(daita)) = daita_settings {
             let DaitaSettings {
                 maybenot_machines,
                 max_decoy_frac: daita_max_decoy_frac,
@@ -484,11 +507,11 @@ impl Display for SetResponse {
     }
 }
 
-impl<T: Display> Display for SetUnset<T> {
+impl<T: Display> Display for Update<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SetUnset::Set(t) => Display::fmt(t, f),
-            SetUnset::Unset => Ok(()),
+            Update::Ignore | Update::Set(None) => Ok(()),
+            Update::Set(Some(value)) => Display::fmt(value, f),
         }
     }
 }
@@ -578,16 +601,13 @@ impl FromStr for Set {
                 }
 
                 "fwmark" => {
-                    ensure!(fwmark.is_none(), "Key {k:?} may not be specified twice");
-                    *fwmark = Some(if v.is_empty() {
-                        SetUnset::Unset
+                    ensure!(fwmark.is_ignore(), "Key {k:?} may not be specified twice");
+                    *fwmark = Update::Set(if v.is_empty() {
+                        None
                     } else {
                         let number: u32 = v.parse().wrap_err(r#"Failed to parse "fwmark""#)?;
-                        match NonZero::new(number) {
-                            Some(number) => SetUnset::Set(number),
-                            None => SetUnset::Unset,
-                        }
-                    })
+                        NonZero::new(number)
+                    });
                 }
 
                 _ => {
@@ -634,19 +654,15 @@ impl SetPeer {
 
                 "preshared_key" => {
                     ensure!(
-                        preshared_key.is_none(),
+                        preshared_key.is_ignore(),
                         "Key {k:?} may not be specified twice",
                     );
-                    *preshared_key = Some(if v.is_empty() {
-                        SetUnset::Unset
+                    *preshared_key = Update::Set(if v.is_empty() {
+                        None
                     } else {
                         let key_bytes: KeyBytes =
                             v.parse().map_err(|e| eyre!("Failed to parse {k:?}: {e}"))?;
-                        if key_bytes.0.iter().all(|&b| b == 0) {
-                            SetUnset::Unset
-                        } else {
-                            SetUnset::Set(key_bytes)
-                        }
+                        (!key_bytes.0.iter().all(|&b| b == 0)).then_some(key_bytes)
                     });
                 }
                 "endpoint" => parse_opt!(k, v, endpoint),
@@ -678,14 +694,14 @@ impl SetPeer {
 /// recognized but anything at all fails, an error is returned.
 #[cfg(feature = "daita-uapi")]
 fn try_process_daita_line(
-    daita_settings: &mut Option<SetUnset<DaitaSettings>>,
+    daita_settings: &mut Update<DaitaSettings>,
     k: &str,
     v: &str,
 ) -> eyre::Result<bool> {
     fn daita_or_bail(
-        daita_settings: &mut Option<SetUnset<DaitaSettings>>,
+        daita_settings: &mut Update<DaitaSettings>,
     ) -> eyre::Result<&mut DaitaSettings> {
-        let Some(SetUnset::Set(daita_settings)) = daita_settings else {
+        let Update::Set(Some(daita_settings)) = daita_settings else {
             bail!("DAITA must be enabled with daita_enable=1");
         };
         Ok(daita_settings)
@@ -699,9 +715,9 @@ fn try_process_daita_line(
             );
 
             if v == "0" {
-                *daita_settings = Some(SetUnset::Unset);
+                *daita_settings = Update::Set(None);
             } else {
-                *daita_settings = Some(SetUnset::Set(DaitaSettings::default()));
+                *daita_settings = Update::Set(Some(DaitaSettings::default()));
             }
         }
         "daita_machine" => {
@@ -763,4 +779,97 @@ impl FromStr for Request {
 fn to_key_value(line: &str) -> eyre::Result<(&str, &str)> {
     line.split_once('=')
         .ok_or(eyre!("expected {line:?} to be `<key>=<value>`"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::{GetPeer, Request, Set, Update};
+    use crate::serialization::KeyBytes;
+
+    fn parse_set(input: &str) -> Set {
+        let Ok(Request::Set(set)) = Request::from_str(input) else {
+            panic!("input should be a valid set request");
+        };
+        set
+    }
+
+    fn key() -> String {
+        "01".repeat(32)
+    }
+
+    #[test]
+    fn omitted_update_fields_are_ignored() {
+        let set = parse_set(&format!("set=1\npublic_key={}\n\n", key()));
+
+        assert!(set.fwmark.is_ignore());
+        assert_eq!(set.peers.len(), 1);
+        assert!(set.peers[0].peer.preshared_key.is_ignore());
+    }
+
+    #[test]
+    fn set_update_values_follow_socket_protocol() {
+        let key = key();
+        let set = parse_set(&format!(
+            "set=1\nfwmark=42\npublic_key={key}\npreshared_key={key}\n\n"
+        ));
+
+        assert!(matches!(
+            set.fwmark,
+            Update::Set(Some(mark)) if mark.get() == 42
+        ));
+        assert!(matches!(
+            set.peers[0].peer.preshared_key,
+            Update::Set(Some(KeyBytes(bytes))) if bytes == [1; 32]
+        ));
+    }
+
+    #[test]
+    fn empty_and_zero_values_unset_like_socket_protocol() {
+        for fwmark in ["", "0"] {
+            for preshared_key in [String::new(), "00".repeat(32)] {
+                let set = parse_set(&format!(
+                    "set=1\nfwmark={fwmark}\npublic_key={}\npreshared_key={preshared_key}\n\n",
+                    key()
+                ));
+
+                assert!(matches!(set.fwmark, Update::Set(None)));
+                assert!(matches!(set.peers[0].peer.preshared_key, Update::Set(None)));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_unsets_still_count_as_duplicate_fields() {
+        let duplicate_fwmark = "set=1\nfwmark=0\nfwmark=1\n\n";
+        assert!(Request::from_str(duplicate_fwmark).is_err());
+
+        let duplicate_psk = format!(
+            "set=1\npublic_key={}\npreshared_key=\npreshared_key={}\n\n",
+            key(),
+            key()
+        );
+        assert!(Request::from_str(&duplicate_psk).is_err());
+    }
+
+    #[test]
+    fn update_display_matches_socket_protocol() {
+        let key = KeyBytes([1; 32]);
+        let mut peer = GetPeer::new(key.0);
+
+        assert_eq!(peer.to_string(), format!("public_key={key}\n"));
+
+        peer.peer.preshared_key = Update::Set(None);
+        assert_eq!(
+            peer.to_string(),
+            format!("public_key={key}\npreshared_key=\n")
+        );
+
+        peer.peer.preshared_key = Update::Set(Some(KeyBytes([1; 32])));
+        assert_eq!(
+            peer.to_string(),
+            format!("public_key={key}\npreshared_key={key}\n")
+        );
+    }
 }

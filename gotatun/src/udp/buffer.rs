@@ -25,8 +25,14 @@ use crate::udp::{UdpRecv, UdpSend};
 /// Packets sent on this [`UdpSend::send_to`] will be buffered on a channel, and asynchronously
 /// processed on another task. This means [`UdpSend::send_to`] won't block unless the channel is
 /// full.
+///
+/// A clone of the wrapped sender is retained, so that non-packet methods such as
+/// [`UdpSend::local_addr`] and [`UdpSend::set_fwmark`] operate on the original socket.
 #[derive(Clone)]
-pub struct BufferedUdpSend {
+pub struct BufferedUdpSend<S> {
+    /// A handle to the wrapped sender, used for control-plane operations.
+    udp: S,
+
     _send_task: Arc<Task>,
 
     /// Channel where IPv4 packets are sent to `_send_task`
@@ -36,9 +42,11 @@ pub struct BufferedUdpSend {
     send_tx_v6: mpsc::Sender<(Packet, SocketAddr)>,
 }
 
-impl BufferedUdpSend {
+impl<S: UdpSend + 'static> BufferedUdpSend<S> {
     /// Wrap a [`UdpSend`] into a [`BufferedUdpSend`] with `capacity`.
-    pub fn new(capacity: usize, udp_tx: impl UdpSend + 'static) -> Self {
+    pub fn new(capacity: usize, udp_tx: S) -> Self {
+        let udp = udp_tx.clone();
+
         let (send_tx_v4, mut send_rx_v4) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
         let (send_tx_v6, mut send_rx_v6) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
 
@@ -83,14 +91,27 @@ impl BufferedUdpSend {
         });
 
         Self {
+            udp,
             _send_task: Arc::new(send_task),
             send_tx_v4,
             send_tx_v6,
         }
     }
+
+    /// Stop the send task and release its UDP sender.
+    ///
+    /// All other `BufferedUdpSend` clones must have been dropped first.
+    pub async fn stop(self) {
+        let Self { _send_task, .. } = self;
+        Arc::try_unwrap(_send_task)
+            .map_err(|_| ())
+            .expect("all BufferedUdpSend clones must be dropped before stop")
+            .stop()
+            .await;
+    }
 }
 
-impl UdpSend for BufferedUdpSend {
+impl<S: UdpSend> UdpSend for BufferedUdpSend<S> {
     type SendManyBuf = ();
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
@@ -110,6 +131,15 @@ impl UdpSend for BufferedUdpSend {
             self.send_tx_v6.max_capacity(),
         );
         self.send_tx_v4.max_capacity()
+    }
+
+    fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
+        self.udp.local_addr()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_fwmark(&self, mark: u32) -> io::Result<()> {
+        self.udp.set_fwmark(mark)
     }
 }
 
@@ -165,6 +195,13 @@ impl BufferedUdpReceive {
             _recv_task: Arc::new(recv_task),
             recv_rx,
         }
+    }
+
+    /// Return a handle to the background receive task.
+    ///
+    /// This can be used to stop and await it after consuming `BufferedUdpReceive`.
+    pub(crate) fn task_handle(&self) -> Arc<Task> {
+        Arc::clone(&self._recv_task)
     }
 }
 

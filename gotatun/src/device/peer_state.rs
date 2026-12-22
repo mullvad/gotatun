@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::device::AllowedIps;
 #[cfg(feature = "daita")]
 use crate::device::daita::{DaitaHooks, DaitaSettings};
-use crate::noise::PresharedKey;
+
 use crate::noise::errors::WireGuardError;
 use crate::noise::{Tunn, TunnResult};
 #[cfg(feature = "daita")]
@@ -135,6 +135,41 @@ impl PeerState {
         Ok(())
     }
 
+    #[cfg(feature = "daita")]
+    pub(crate) async fn set_daita_settings<T: super::DeviceTransports>(
+        &mut self,
+        daita_settings: Option<DaitaSettings>,
+        peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>,
+        connection: Option<&super::Connection<T>>,
+        tun_rx_mtu: MtuWatcher,
+    ) -> Result<(), super::Error> {
+        let new_daita = match (daita_settings.clone(), connection) {
+            (Some(settings), Some(connection)) => Some(DaitaHooks::new(
+                settings,
+                std::sync::Arc::downgrade(peer),
+                tun_rx_mtu,
+                connection.buffered_udp_tx.clone(),
+                connection.pool.clone(),
+            )?),
+            _ => None,
+        };
+
+        self.daita_settings = daita_settings;
+        let old_daita = std::mem::replace(&mut self.daita, new_daita);
+        if let Some(old_daita) = old_daita {
+            old_daita.stop().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "daita")]
+    pub(crate) async fn stop_daita(peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>) {
+        let daita = peer.lock().await.daita.take();
+        if let Some(daita) = daita {
+            daita.stop().await;
+        }
+    }
+
     pub fn update_timers(&mut self) -> Result<Option<WgKind>, WireGuardError> {
         self.tunnel.update_timers()
     }
@@ -173,41 +208,6 @@ impl PeerState {
         self.daita_settings.as_ref()
     }
 
-    #[cfg(feature = "daita-uapi")]
-    pub(crate) async fn set_daita_settings<T: super::DeviceTransports>(
-        &mut self,
-        daita_settings: Option<DaitaSettings>,
-        peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>,
-        connection: Option<&super::Connection<T>>,
-        tun_rx_mtu: MtuWatcher,
-    ) -> Result<(), super::Error> {
-        let new_daita = match (daita_settings.clone(), connection) {
-            (Some(settings), Some(connection)) => Some(DaitaHooks::new(
-                settings,
-                std::sync::Arc::downgrade(peer),
-                tun_rx_mtu,
-                connection.buffered_udp_tx.clone(),
-                connection.pool.clone(),
-            )?),
-            _ => None,
-        };
-
-        self.daita_settings = daita_settings;
-        let old_daita = std::mem::replace(&mut self.daita, new_daita);
-        if let Some(old_daita) = old_daita {
-            old_daita.stop().await;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "daita")]
-    pub(crate) async fn stop_daita(peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>) {
-        let daita = peer.lock().await.daita.take();
-        if let Some(daita) = daita {
-            daita.stop().await;
-        }
-    }
-
     #[cfg(feature = "daita")]
     pub fn daita(&self) -> Option<&DaitaHooks> {
         self.daita.as_ref()
@@ -217,19 +217,7 @@ impl PeerState {
         &self.endpoint
     }
 
-    pub fn allowed_ips(&self) -> impl Iterator<Item = IpNetwork> + '_ {
-        self.allowed_ips.iter().map(|((), network)| network)
-    }
-
     pub fn time_since_last_handshake(&self) -> Option<std::time::Duration> {
         self.tunnel.time_since_last_handshake()
-    }
-
-    pub fn persistent_keepalive(&self) -> Option<u16> {
-        self.tunnel.persistent_keepalive()
-    }
-
-    pub fn preshared_key(&self) -> Option<&PresharedKey> {
-        self.tunnel.preshared_key()
     }
 }

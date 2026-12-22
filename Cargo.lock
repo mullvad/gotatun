@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "gotatun"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64",
  "bytes",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "gotatun-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "clap 3.2.25",
  "daemonize",
