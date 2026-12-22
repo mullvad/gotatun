@@ -52,11 +52,12 @@
 //! assert_eq!(&example_ipv4_icmp[20..][..12], b"Hello there!");
 //! ```
 
-use core::{
-    fmt::{self, Debug},
-    marker::PhantomData,
-    ops::{Deref, DerefMut},
-};
+extern crate alloc;
+
+use alloc::alloc::{Allocator, Global};
+use core::fmt::{self, Debug};
+use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut};
 
 use bytes::BytesMut;
 use duplicate::duplicate_item;
@@ -111,8 +112,8 @@ pub use wg::*;
 /// let ipv4_packet: Packet<Ipv4> = raw_packet.try_into_ipvx().unwrap().unwrap_left();
 /// assert_eq!(&ip_header, &ipv4_packet.header);
 /// ```
-pub struct Packet<Kind: ?Sized = [u8]> {
-    inner: PacketInner,
+pub struct Packet<Kind: ?Sized = [u8], A: Allocator = Global> {
+    inner: PacketInner<A>,
 
     /// Marker type defining what type `Bytes` is.
     ///
@@ -121,8 +122,9 @@ pub struct Packet<Kind: ?Sized = [u8]> {
     _kind: PhantomData<Kind>,
 }
 
-struct PacketInner {
-    buf: Vec<u8>,
+struct PacketInner<A: Allocator = Global> {
+    // TODO: Replace `_return_to_pool` with `alloc`.
+    buf: Vec<u8, A>,
 
     // If the [BytesMut] was allocated by a [PacketBufPool], this will return the buffer to be
     // re-used later.
@@ -133,12 +135,12 @@ struct PacketInner {
 pub trait PoD: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligned {}
 impl<T: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligned + ?Sized> PoD for T {}
 
-impl<T: IntoBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
+impl<T: IntoBytes + KnownLayout + Immutable + ?Sized, A: Allocator> Packet<T, A> {
     /// Cast `T` to `Y` without checking anything.
     ///
     /// Only invoke this after checking that the backing buffer contain a bitwise valid `Y` type.
     /// Incorrect usage of this function will cause [`Packet::deref`] to panic.
-    fn cast<Y: FromBytes + KnownLayout + Immutable + ?Sized>(self) -> Packet<Y> {
+    fn cast<Y: FromBytes + KnownLayout + Immutable + ?Sized>(self) -> Packet<Y, A> {
         Packet {
             inner: self.inner,
             _kind: PhantomData::<Y>,
@@ -158,12 +160,28 @@ impl<T: IntoBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
     }
 }
 
-impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
+impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized, A: Allocator> Packet<T, A> {
+    /// Create a `Packet<T>` from a `&T` using a custom allocator.
+    pub fn copy_from_in(payload: &T, alloc: A) -> Self {
+        let bytes = payload.as_bytes();
+        let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
+        buf.extend_from_slice(bytes);
+        Self {
+            inner: PacketInner {
+                buf,
+                _return_to_pool: None,
+            },
+            _kind: PhantomData::<T>,
+        }
+    }
+}
+
+impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T, Global> {
     /// Create a `Packet<T>` from a `&T`.
     pub fn copy_from(payload: &T) -> Self {
-        // TODO: Allow for custom allocators.
+        let alloc = Global;
         let bytes = payload.as_bytes();
-        let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+        let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
         buf.extend_from_slice(bytes);
         Self {
             inner: PacketInner {
@@ -345,6 +363,21 @@ impl Packet<[u8]> {
     /// - The IPv6 payload is smaller than [`Ipv6Header::payload_length`].
     pub fn try_into_ipvx(self) -> eyre::Result<Either<Packet<Ipv4>, Packet<Ipv6>>> {
         self.try_into_ip()?.try_into_ipvx()
+    }
+}
+
+impl<A: Allocator> Packet<[u8], A> {
+    /// Allocate a new packet using the provided allocator.
+    pub fn new_in(bytes: BytesMut, alloc: A) -> Self {
+        let mut buf = Vec::with_capacity_in(bytes.len(), alloc);
+        buf.extend_from_slice(&bytes);
+        Self {
+            inner: PacketInner {
+                buf,
+                _return_to_pool: None,
+            },
+            _kind: PhantomData::<[u8]>,
+        }
     }
 }
 
