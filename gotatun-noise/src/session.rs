@@ -13,7 +13,7 @@
 use crate::errors::WireGuardError;
 use crate::index_table::Index;
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use core::fmt;
 #[cfg(target_has_atomic = "64")]
 use core::sync::atomic::AtomicU64;
@@ -318,7 +318,7 @@ impl Session {
         // shift the packet buffer slice onto the decrypted data
         let mut packet = packet.into_bytes();
         let buf = packet.buf_mut();
-        buf.advance(WgDataHeader::LEN);
+        buf.drain(..WgDataHeader::LEN);
         buf.truncate(decrypted_len);
 
         // After decryption is done, check counter again, and mark as received

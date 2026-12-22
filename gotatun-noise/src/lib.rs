@@ -553,7 +553,7 @@ fn pad_to_x16(mut packet: Packet, tun_mtu: impl FnOnce() -> u16) -> Packet {
     };
 
     debug_assert!(padded_packet_len >= packet.len());
-    packet.buf_mut().resize(padded_packet_len, 0);
+    packet.resize(padded_packet_len);
 
     packet
 }

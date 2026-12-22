@@ -58,7 +58,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use duplicate::duplicate_item;
 use either::Either;
 use eyre::{bail, eyre};
@@ -122,7 +122,7 @@ pub struct Packet<Kind: ?Sized = [u8]> {
 }
 
 struct PacketInner {
-    buf: BytesMut,
+    buf: Vec<u8>,
 
     // If the [BytesMut] was allocated by a [PacketBufPool], this will return the buffer to be
     // re-used later.
@@ -161,9 +161,13 @@ impl<T: IntoBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
 impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
     /// Create a `Packet<T>` from a `&T`.
     pub fn copy_from(payload: &T) -> Self {
+        // TODO: Allow for custom allocators.
+        let bytes = payload.as_bytes();
+        let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+        buf.extend_from_slice(bytes);
         Self {
             inner: PacketInner {
-                buf: BytesMut::from(payload.as_bytes()),
+                buf,
                 _return_to_pool: None,
             },
             _kind: PhantomData::<T>,
@@ -251,9 +255,11 @@ impl TryFrom<Packet<FromType>> for Packet<ToType> {
 
 impl Default for Packet<[u8]> {
     fn default() -> Self {
+        // TODO: Allow custom allocator.
+        let buf = Vec::new_in(std::alloc::Global);
         Self {
             inner: PacketInner {
-                buf: BytesMut::default(),
+                buf,
                 _return_to_pool: None,
             },
             _kind: PhantomData,
@@ -267,9 +273,11 @@ impl Packet<[u8]> {
     /// This is used internally by [`PacketBufPool`] to create packets that are
     /// automatically returned to the pool when dropped.
     pub fn new_from_pool(return_to_pool: ReturnToPool, bytes: BytesMut) -> Self {
+        let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+        buf.extend_from_slice(&bytes);
         Self {
             inner: PacketInner {
-                buf: bytes,
+                buf,
                 _return_to_pool: Some(return_to_pool),
             },
             _kind: PhantomData::<[u8]>,
@@ -278,22 +286,32 @@ impl Packet<[u8]> {
 
     /// Create a `Packet::<u8>` from a [`BytesMut`].
     pub fn from_bytes(bytes: BytesMut) -> Self {
+        let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+        buf.extend_from_slice(&bytes);
+        debug_assert_eq!(bytes.as_bytes(), buf.as_bytes());
         Self {
             inner: PacketInner {
-                buf: bytes,
+                buf,
                 _return_to_pool: None,
             },
             _kind: PhantomData::<[u8]>,
         }
     }
 
-    /// See [`BytesMut::truncate`].
+    /// See [`Vec::truncate`].
+    #[inline(always)]
     pub fn truncate(&mut self, new_len: usize) {
         self.inner.buf.truncate(new_len);
     }
 
+    /// See [`Vec::resize`].
+    #[inline(always)]
+    pub fn resize(&mut self, new_len: usize) {
+        self.inner.buf.resize(new_len, 0);
+    }
+
     /// Get direct mutable access to the backing buffer.
-    pub fn buf_mut(&mut self) -> &mut BytesMut {
+    pub fn buf_mut(&mut self) -> &mut Vec<u8> {
         &mut self.inner.buf
     }
 
@@ -465,21 +483,24 @@ impl<T: PoD + ?Sized> Packet<Ipv4<T>> {
             Ipv4Header::LEN,
             "IPv4 header length must be 20 bytes (IHL = 5)"
         );
-        self.inner.buf.advance(Ipv4Header::LEN);
+        // TODO: Can this be optimized ?
+        self.inner.buf.drain(..Ipv4Header::LEN);
         self.cast::<T>()
     }
 }
 impl<T: PoD + ?Sized> Packet<Ipv6<T>> {
     /// Strip the IPv6 header and return the payload.
     pub fn into_payload(mut self) -> Packet<T> {
-        self.inner.buf.advance(Ipv6Header::LEN);
+        // TODO: Can this be optimized ?
+        self.inner.buf.drain(..Ipv6Header::LEN);
         self.cast::<T>()
     }
 }
 impl<T: PoD + ?Sized> Packet<Udp<T>> {
     /// Strip the UDP header and return the payload.
     pub fn into_payload(mut self) -> Packet<T> {
-        self.inner.buf.advance(UdpHeader::LEN);
+        // TODO: Can this be optimized ?
+        self.inner.buf.drain(..UdpHeader::LEN);
         self.cast::<T>()
     }
 }
@@ -509,9 +530,12 @@ where
 impl<Kind: ?Sized> Clone for Packet<Kind> {
     /// This clone will cause an allocation and will not return the buffer to the pool.
     fn clone(&self) -> Self {
+        let bytes = &self.inner.buf;
+        let mut buf = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+        buf.clone_from_slice(bytes);
         Self {
             inner: PacketInner {
-                buf: self.inner.buf.clone(),
+                buf,
                 _return_to_pool: None, // Clone does not return to pool
             },
             _kind: PhantomData,

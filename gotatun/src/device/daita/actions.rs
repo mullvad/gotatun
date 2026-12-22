@@ -248,7 +248,7 @@ where
         decoy_packet_buf
             .buf_mut()
             .extend_from_slice(decoy_packet_header.as_bytes());
-        decoy_packet_buf.buf_mut().resize(mtu.into(), 0);
+        decoy_packet_buf.resize(mtu.into());
         decoy_packet_buf
     }
 
